@@ -24,8 +24,9 @@ each file and archive SHA-256, platform, architecture and build configuration.
 It is not an official-source or publisher signature.
 No artifact is uploaded or installed automatically.
 
-The repository manifest declares `codex-plugin-macos-arm64.zip`. Packaging
-requires the built adapter to match the declared platform and architecture.
+The distributed archive, `codex-plugin-macos-arm64.zip`, is for Apple silicon
+(`arm64`) Macs. Packaging requires the built adapter to match the declared
+platform and architecture.
 The archive carries the repository's exact manifest bytes; its `platform_paths`
 selects the executable. The manifest's `minimum_host` declares the required
 Computer MCP version. Official GitHub installation verifies the archive
@@ -104,10 +105,10 @@ whole settings object. Setting `args` to null follows package defaults, while
 an empty array starts the adapter in protocol-inspection mode. App changes and
 CLI changes use the same host transaction and stale-revision protection.
 
-Use `plugins doctor codex` for package/file checks. A successful report is not
-a model-authentication or complete-workflow readiness claim. Discovery itself
-does not launch Codex. Host launch metadata binds the workspace and read-only
-boundary when serving through Computer MCP.
+Use `plugins doctor codex` to check package files and adapter availability.
+The adapter resolves the vendor CLI when starting Codex. Model authentication
+and workflow readiness are separate checks. Host launch metadata binds the
+workspace and read-only boundary when serving through Computer MCP.
 
 ## Stop, update, roll back and remove
 

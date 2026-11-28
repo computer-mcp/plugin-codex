@@ -348,8 +348,9 @@ private struct HostDiagnosticsStub: CodexHostDiagnostics {
   let value: CodexHostDiagnosticSnapshot
   let denied: Bool
 
-  func snapshot(limit: Int, now: Date) throws -> CodexHostDiagnosticSnapshot {
+  func snapshot(limit: Int, invocationID: UUID?, now: Date) throws -> CodexHostDiagnosticSnapshot {
     #expect(limit == 1)
+    #expect(invocationID == nil)
     if denied { throw CodexToolError.disabled("Fixture host denied audit access.") }
     return value
   }

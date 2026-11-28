@@ -1198,6 +1198,9 @@ path = {q(str(self.root / name))}
                 require(any(row["decision"] == "allowed"
                             and row["socket_connection_id"] == execution["socket_connection_id"]
                             for row in reads), reads)
+                bounded = host.call("codex.diagnostics.snapshot", {"limit": 1})
+                require(bounded["host_diagnostics_available"]
+                        and len(bounded["recent_tool_audits"]) == 1, bounded)
             (self.root / f"vendor-{generation}.json").write_text(json.dumps(vendor, indent=2) + "\n")
             if generation == 1:
                 worktree, parent = self.provision_worktree(host)

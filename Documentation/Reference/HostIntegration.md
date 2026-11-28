@@ -93,10 +93,13 @@ Plan and provision in the source project. Copy the returned `perform_arguments`,
 including any explicit nulls. Omitted or null `branch` selects
 `worktree/<name>`. Omitted or null `base` selects the source main checkout's
 current branch when the host reserves the perform call. Supply an explicit base
-branch for a detached source. The resolved result includes the child project,
-worktree ID, checkout path, branch, base and warnings. Lease disposition is
-reported separately. If the child has a conflicting writer lease, settle that
-lease before acquiring one explicitly in the child.
+branch for a detached source. An adapter in a read-only source project sandbox
+can request provisioning when the caller has the required host authorization.
+Computer MCP performs the Git writes and registers the child project while the
+source adapter stays within its read-only sandbox. The resolved result includes
+the child project, worktree ID, checkout path, branch, base and warnings. Lease
+disposition is reported separately. If the child has a conflicting writer lease,
+settle that lease before acquiring one explicitly in the child.
 
 Select the returned child project to release its Codex writer lease and plan
 removal. The review binds `force`, which defaults to false. The host drains
@@ -120,12 +123,19 @@ Lease expiry changes metadata only.
 ## Diagnostics
 
 `codex.diagnostics.snapshot` combines adapter state with host records only when
-this callback service is available. The host filters records by project,
-verified subject and profile before limiting the result. Connection and channel
-identifiers remain audit metadata, not new authorization subjects. It exposes
-receipt IDs and digests rather than command bodies or secrets. Native configuration overrides and actual resolved configuration remain
-distinct. Use `config/read` through `codex.app.methods.call` for the vendor
-configuration; diagnostics do not infer effective Full Access from host grants.
+this callback service is available. Deploy the Codex adapter with a Computer MCP
+host that supports the optional `invocation_id` on the private
+`host.diagnostics.snapshot` callback, then restart the provider. Registered
+dispatch forwards the admitted invocation UUID from host request metadata and
+the requested limit. Callers can set `limit` on the public tool. Standalone
+diagnostics report adapter state.
+
+The host filters records by project, verified subject and profile before limiting
+the result. Connection and channel identifiers are audit metadata. The tool exposes
+receipt IDs and digests, and the host keeps command bodies and secrets. Adapter
+diagnostics report native configuration overrides. Use `config/read` through
+`codex.app.methods.call` to see the resolved vendor configuration and check Full
+Access.
 
 The host permits 1–1000 requested records and bounds the complete service result.
 Reduce `limit` when the response would exceed the byte limit. Inspection does not
@@ -170,11 +180,12 @@ another client must be resolved through that client's controls. Never use
 ### Execution or permissions fail
 
 Inspect App Server with `codex.app.status` and Exec with `codex.exec.list`
-independently. The host's provider/package doctor checks availability; it does
-not prove model authentication. Verify the selected executable and native
-configuration, including personal provider, MCP, Skills and hooks settings.
-A slow or broken personal integration can delay startup. Diagnose credentials
-in Codex's own store rather than copying them into host configuration.
+independently. The host's `plugins doctor codex` checks package and adapter
+availability. The Codex adapter resolves the vendor CLI when it needs to start
+Codex. Verify the configured vendor executable, its model authentication, and
+native configuration, including personal provider, MCP, Skills and hooks
+settings. A slow or broken personal integration can delay startup. Diagnose
+credentials in Codex's own store rather than copying them into host configuration.
 An unavailable custom program fails explicitly; it never falls back to a
 different executable. For a non-Git initial directory, select Exec's native
 `options.skip_git_repo_check` explicitly.

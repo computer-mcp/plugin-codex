@@ -4,7 +4,8 @@ import Foundation
 /// visible, bounded audit receipts.
 /// This interface does not confer database access or approval authority.
 protocol CodexHostDiagnostics: Sendable {
-  func snapshot(limit: Int, now: Date) async throws -> CodexHostDiagnosticSnapshot
+  func snapshot(limit: Int, invocationID: UUID?, now: Date) async throws
+    -> CodexHostDiagnosticSnapshot
 }
 
 struct CodexHostDiagnosticSnapshot: Sendable {

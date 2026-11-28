@@ -78,7 +78,8 @@ struct CodexAppServerProvider: Sendable {
     case "codex.diagnostics.snapshot":
       let limit = try Self.boundedInt("limit", in: object, default: 100, range: 1...1_000)
       let now = Date()
-      let hostSnapshot = try await hostDiagnostics?.snapshot(limit: limit, now: now)
+      let hostSnapshot = try await hostDiagnostics?.snapshot(
+        limit: limit, invocationID: hostInvocation?.invocationID, now: now)
       result = try await CodexOperationalDiagnostics.snapshot(
         database: database, owner: owner, configuredSandbox: configuredSandbox,
         limit: limit, hostSnapshot: hostSnapshot, unboundStateAvailable: unboundStateAvailable,

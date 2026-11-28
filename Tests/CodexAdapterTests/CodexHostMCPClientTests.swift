@@ -156,6 +156,54 @@ struct CodexHostMCPClientTests {
     }
   }
 
+  @Test(arguments: [false, true])
+  func diagnosticsDispatchForwardsLimitAndOptionalHostInvocation(_ admitted: Bool) async throws {
+    let host = try HostClientFixture(
+      peerContract: CodexProjectContract.identifier,
+      launchContract: CodexProjectContract.identifier)
+    let provider = CodexAppServerProvider(
+      appServer: FakeAppServerRuntime(), owner: host.owner, database: nil,
+      workspaceURL: URL(fileURLWithPath: "/tmp"), recentThreadReader: nil,
+      localControlAllowed: false, hostDiagnostics: host.client)
+    let pair = await InMemoryTransport.createConnectedPair()
+    try await pair.server.connect()
+    try await host.start()
+    let serving = Task {
+      try await CodexAdapterServer.serve(transport: pair.server, appServer: provider)
+    }
+    let client = MCP.Client(name: "diagnostics-dispatch-fixture", version: "1")
+    do {
+      _ = try await client.connect(transport: pair.client)
+      let invocationID = UUID()
+      let metadata =
+        admitted
+        ? MCP.Metadata(additionalFields: [
+          CodexHostInvocation.invocationKey: .string(invocationID.uuidString)
+        ]) : nil
+      let request = try await client.send(
+        MCP.CallTool.request(
+          .init(name: "codex.diagnostics.snapshot", arguments: ["limit": .int(7)], meta: metadata)))
+      let response = try await request.value
+      #expect(response.isError == false)
+      let result = try #require(response.structuredContent?.objectValue?["result"]?.objectValue)
+      #expect(result["host_diagnostics_available"] == .bool(true))
+      let calls = await host.state.calls
+      #expect(calls.map(\.0) == ["host.diagnostics.snapshot"])
+      var expectedArguments: [String: MCP.Value] = ["limit": .int(7)]
+      if admitted { expectedArguments["invocation_id"] = .string(invocationID.uuidString) }
+      #expect(calls.first?.1 == expectedArguments)
+      await client.disconnect()
+      try await serving.value
+      await host.close()
+    } catch {
+      await client.disconnect()
+      await pair.server.disconnect()
+      await host.close()
+      _ = try? await serving.value
+      throw error
+    }
+  }
+
   @Test(arguments: [nil, "projects-v0", "projects-v1"] as [String?])
   func lifecycleRequiresObservedHostContract(_ marker: String?) async throws {
     let fixture = try HostClientFixture(peerContract: marker, launchContract: "projects-v1")
@@ -210,6 +258,10 @@ struct CodexHostMCPClientTests {
 
 private final class HostClientFixture: Sendable {
   let state = HostClientState()
+  let owner = CodexRuntimeOwner(
+    workspaceID: "fixture", profileID: "fixture", caller: "secure-tunnel",
+    transport: "gateway_socket", socketConnectionID: "fixture-socket", tunnelInstanceID: nil,
+    tunnelProfileID: nil, principalID: "subject-a")
   let transport: MCPInheritedSocketTransport
   let client: CodexHostMCPClient
   let server = MCP.Server(name: "host-fixture", version: "1", capabilities: .init(tools: .init()))
@@ -219,11 +271,7 @@ private final class HostClientFixture: Sendable {
     let pair = try MCPInheritedSocketTransport.makePair()
     transport = try MCPInheritedSocketTransport(takingOwnershipOf: pair.0)
     client = try CodexHostMCPClient(
-      takingOwnershipOf: pair.1,
-      owner: .init(
-        workspaceID: "fixture", profileID: "fixture", caller: "secure-tunnel",
-        transport: "gateway_socket", socketConnectionID: "fixture-socket", tunnelInstanceID: nil,
-        tunnelProfileID: nil, principalID: "subject-a"), launchContract: launchContract)
+      takingOwnershipOf: pair.1, owner: owner, launchContract: launchContract)
   }
   func start() async throws {
     await server.withMethodHandler(MCP.CallTool.self) { [state] params in
@@ -257,6 +305,15 @@ private actor HostClientState {
       result = .object([
         "decision": .string("allowed"), "capability_id": arguments["capability_id"]!,
         "risk": .string(risk), "requirements": .object([:]),
+      ])
+    } else if params.name == "host.diagnostics.snapshot" {
+      result = .object([
+        "owner": .object([
+          "project_id": .string("fixture"), "profile_id": .string("fixture"),
+          "caller": .string("secure-tunnel"), "transport": .string("gateway_socket"),
+          "socket_connection_id": .string("fixture-socket"), "principal_id": .string("subject-a"),
+        ]),
+        "recent_tool_audits": .array([]),
       ])
     } else if params.name == "host.projects.worktree_add" {
       return .init(

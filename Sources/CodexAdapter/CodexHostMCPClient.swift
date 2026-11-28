@@ -247,11 +247,15 @@ actor CodexHostMCPClient: CodexHostTools, CodexProjectServices,
 }
 
 extension CodexHostMCPClient {
-  func snapshot(limit: Int, now: Date) async throws -> CodexHostDiagnosticSnapshot {
+  func snapshot(limit: Int, invocationID: UUID?, now: Date) async throws
+    -> CodexHostDiagnosticSnapshot
+  {
     guard (1...1000).contains(limit) else {
       throw CodexToolError.invalidArguments("Host diagnostic limit must be 1...1000.")
     }
-    let value = try await service("host.diagnostics.snapshot", ["limit": .integer(Int64(limit))])
+    var arguments: [String: JSONValue] = ["limit": .integer(Int64(limit))]
+    if let invocationID { arguments["invocation_id"] = .string(invocationID.uuidString) }
+    let value = try await service("host.diagnostics.snapshot", arguments)
     guard let object = value.objectValue,
       let returnedOwner = object["owner"],
       try JSONDecoder().decode(
