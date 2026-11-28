@@ -23,6 +23,11 @@ struct RegisteredHost {
       print(ComputerMCPCLI.version)
     case "app-server":
       try runPeer()
+    case "exec":
+      guard let path = ProcessInfo.processInfo.environment["CODEX_HOME"]
+      else { throw FixtureError.invalidPeerMessage }
+      try Data().write(to: URL(fileURLWithPath: path).appendingPathComponent("exec-started"))
+      throw FixtureError.invalidPeerMessage
     case "register", "serve", "deny-source", "restore-source":
       guard arguments.count == 2 || (arguments.count == 4 && arguments[0] == "serve")
       else { throw FixtureError.invalidArguments }

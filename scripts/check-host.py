@@ -24,6 +24,7 @@ import sys
 import tarfile
 import threading
 import time
+import tomllib
 from types import SimpleNamespace
 import uuid
 
@@ -416,9 +417,12 @@ CONTAINER_RISKS = {
     "codex.protocol.methods.describe": "read-only",
     "codex.app.methods.list": "read-only",
     "codex.app.methods.describe": "read-only",
+    "codex.app.methods.call": "full-shell",
+    "codex.app.events.read": "read-only",
     "codex.app.approvals.list": "read-only",
     "codex.app.approvals.respond": "full-shell",
     "codex.app.native.thread.loaded.list": "read-only",
+    "codex.exec.start": "full-shell",
     "codex.exec.list": "read-only",
     "codex.app.status": "read-only",
     "codex.app.thread.loaded.list": "read-only",
@@ -969,6 +973,18 @@ path = {q(str(self.root / name))}
         catalog = "codex.protocol.methods.list"
         read = "codex.diagnostics.snapshot"
         write = "codex.worktree.leases.acquire"
+        # The fixture now exposes the existing events reader without a manifest
+        # override, as it would for a newly surfaced read-only method.
+        unlisted_calls = {
+            "codex.app.methods.call": {"method": "thread/loaded/list", "params": {}},
+            "codex.exec.start": {"prompt": "Reply with OK."},
+            "codex.app.events.read": {"after_cursor": 0, "max_results": 1},
+        }
+        with (self.package / MANIFEST.name).open("rb") as manifest:
+            contribution = next(item for item in tomllib.load(manifest)["mcp"] if item["id"] == "app-server")
+        require("requirements" not in contribution
+                and unlisted_calls.keys().isdisjoint(contribution.get("tool_requirements", {})),
+                "Fallback cases must be absent from the selected contribution's requirements")
         for indirect in (False, True):
             host = Host(self, indirect=indirect, profile="reader", unbound=True)
             host.call(catalog)
@@ -982,6 +998,14 @@ path = {q(str(self.root / name))}
             host.call(catalog)
             for name in ("codex.app.status", "codex.app.native.thread.loaded.list", "codex.exec.list"):
                 require_admission_refusal(host.dispatch(name))
+            for name, arguments in unlisted_calls.items():
+                result = host.raw(name, arguments, gateway_envelope=True)
+                error = result.get("structuredContent", {}).get("error", {})
+                require(result.get("isError") is True and error.get("code") == "permission.required"
+                        and error.get("call_dispatched") is False
+                        and [(request.get("permission"), request.get("object"), request.get("value"))
+                             for request in error.get("requests", [])] == [("project", "other", "write")],
+                        result)
             if indirect:
                 host.select_project("other")
                 require_admission_refusal(host.dispatch(read))
@@ -989,8 +1013,34 @@ path = {q(str(self.root / name))}
                 host.workspace = "other"
                 require_refusal(host.dispatch(read), "gateway.tool_unknown")
             host.close()
-        require(not (self.home / "vendor.json").exists(), "Catalog, read or refused call started the peer")
+        require(not any((self.home / name).exists() for name in ("peer-count", "exec-started")),
+                "Catalog, read or refused call started the peer")
         self.record("direct-and-forwarded-tool-requirements-and-conservative-fallback")
+
+    def plugin_use_permissions(self):
+        host = Host(self, with_observer=True)
+        catalog = "codex.protocol.methods.list"
+        arguments = {"limit": 1}
+        for indirect in (False, True):
+            host.indirect = indirect
+            require(host.call("codex.app.events.read", {"after_cursor": 0, "max_results": 1})["events"] == [],
+                    "Expected an empty event buffer for the newly exposed reader")
+            require(host.call(catalog, arguments)["methods"], "Expected a catalog entry")
+        self.revoke("acceptance")
+        for indirect in (False, True):
+            host.indirect = indirect
+            result = host.raw(catalog, arguments, gateway_envelope=True)
+            error = result.get("structuredContent", {}).get("error", {})
+            require(result.get("isError") is True and error.get("code") == "permission.denied"
+                    and error.get("reason") == 'permissionDenied(ComputerMCPPermissions.Permission.plugin("codex"))',
+                    result)
+        project_read = host.client.send("tools/call", {
+            "name": "file.read", "arguments": {"project_id": "primary", "path": "product.txt"},
+        })
+        require(unwrap(project_read)["content"] == "caller project fixture\n", project_read)
+        host.close()
+        require(not (self.home / "peer-count").exists(), "Plugin use checks started the peer")
+        self.record("direct-and-forwarded-admission-requires-plugin-use")
 
     def project_selection(self):
         name = "codex.protocol.methods.list"
@@ -1557,6 +1607,7 @@ path = {q(str(self.root / name))}
         self.catalog_permissions()
         self.scoped_worktree_permissions()
         for name, check, settings in (
+            ("plugin-use", "plugin_use_permissions", {}),
             ("cold", "cold_catalog_and_reads", {}),
             ("single-project", "project_selection", {"project_count": 1}),
             ("no-project", "project_selection", {"project_count": 0}),
