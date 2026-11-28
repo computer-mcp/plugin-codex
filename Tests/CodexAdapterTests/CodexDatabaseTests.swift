@@ -7,7 +7,11 @@ import Testing
 struct CodexDatabaseTests {
   @Test
   func testPersistsCodexApprovalAndRuntimeOwnershipReceipts() throws {
-    let database = try CodexDatabase(inMemory: ())
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("codex.sqlite").path
+    let database = try CodexDatabase(path: path)
     let timestamp = Date(timeIntervalSince1970: 2_000)
     let owner = CodexRuntimeOwner(
       workspaceID: "workspace-1",
@@ -85,6 +89,29 @@ struct CodexDatabaseTests {
     #expect(try database.codexRuntimeLeases() == [lease])
     #expect(try database.codexThreadOwnership(threadID: ownership.threadID) == ownership)
     #expect(try database.codexThreadOwnerships(workspaceID: "workspace-1") == [ownership])
+
+    let otherConnection = try CodexDatabase(path: path)
+    let observed = try #require(try otherConnection.codexApproval(id: approval.id))
+    var winner = approval
+    winner.state = .approved
+    winner.decision = .string("accept")
+    winner.response = .object(["decision": .string("accept")])
+    try database.saveCodexApproval(winner)
+    #expect(
+      try otherConnection.interruptPendingCodexApproval(
+        observed, at: timestamp, reason: "Orphaned") == winner)
+    #expect(try database.codexApproval(id: winner.id) == winner)
+
+    var reassigned = approval
+    reassigned.owner = owner
+    try database.saveCodexApproval(reassigned)
+    #expect(
+      try otherConnection.interruptPendingCodexApproval(
+        observed, at: timestamp, reason: "Orphaned") == reassigned)
+    #expect(try database.codexApproval(id: reassigned.id) == reassigned)
+    #expect(
+      try otherConnection.interruptPendingCodexApproval(
+        reassigned, at: timestamp, reason: "Orphaned")?.state == .interrupted)
   }
 
   @Test

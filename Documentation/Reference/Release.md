@@ -121,9 +121,17 @@ registering it in the disposable Host database. The report in
 executables and the authorization revisions. The driver uses a deterministic vendor peer with network access
 disabled. Through standard MCP it verifies project and caller binding, Host
 worktree creation and removal, persisted state across restart, and caller and
-provider revocation. The restart check confirms that a dead runtime receipt
+provider revocation. It also checks exact tool requirements, cold discovery
+and reads, and lease and worktree ownership across callers and derived
+projects. The restart check confirms that a dead runtime receipt
 grants no live authority and uses the adapter's stale-record cleanup when
 needed. Rerun the gate after changing either source revision.
+
+For local checks from source, run the same registered fixture with
+`--mode source --host <CodexRegisteredHost> --adapter <codex-mcp-adapter>`
+and a new `--output-directory`. Build the fixture and adjacent execution
+bootstrap from the pinned Host and use the adapter and its resource bundle
+from the candidate build. CI verifies the relocated release archive.
 
 `check-workflow.py` can separately exercise native approvals, turns,
 cancellation, reconnection and owned-process cleanup through standard MCP

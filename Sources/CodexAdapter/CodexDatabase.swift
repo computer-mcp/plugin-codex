@@ -48,6 +48,29 @@ final class CodexDatabase: @unchecked Sendable {
     }
   }
 
+  func interruptPendingCodexApproval(
+    _ approval: CodexApprovalRecord, at now: Date, reason: String, decision: JSONValue? = nil
+  ) throws -> CodexApprovalRecord? {
+    try writer.write { database in
+      guard var row = try CodexApprovalRecordRow.fetchOne(database, key: approval.id) else {
+        return nil
+      }
+      let current = try row.value()
+      guard current.state == .pending, current.runtimeID == approval.runtimeID,
+        current.workspaceID == approval.workspaceID, current.owner == approval.owner
+      else { return current }
+
+      row.state = CodexApprovalState.interrupted.rawValue
+      row.resolvedAt = now
+      row.resolutionReason = reason
+      if let decision {
+        row.decision = try CodexApprovalRecordRow.encode(decision)
+      }
+      try row.update(database)
+      return try row.value()
+    }
+  }
+
   func codexApprovals(
     workspaceID: String? = nil,
     limit: Int = 500
@@ -68,6 +91,12 @@ final class CodexDatabase: @unchecked Sendable {
   func saveCodexRuntimeLease(_ lease: CodexRuntimeLeaseRecord) throws {
     try writer.write { database in
       try CodexRuntimeLeaseRow(lease).save(database)
+    }
+  }
+
+  func codexRuntimeLease(id: String) throws -> CodexRuntimeLeaseRecord? {
+    try writer.read { database in
+      try CodexRuntimeLeaseRow.fetchOne(database, key: id)?.value()
     }
   }
 
@@ -701,7 +730,7 @@ private struct CodexApprovalRecordRow: Codable, FetchableRecord, PersistableReco
     )
   }
 
-  private static func encode(_ value: JSONValue) throws -> String {
+  static func encode(_ value: JSONValue) throws -> String {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let data = try encoder.encode(value)

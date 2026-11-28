@@ -23,7 +23,7 @@ struct RegisteredHost {
       print(ComputerMCPCLI.version)
     case "app-server":
       try runPeer()
-    case "register", "serve":
+    case "register", "serve", "deny-source", "restore-source":
       guard arguments.count == 2 || (arguments.count == 4 && arguments[0] == "serve")
       else { throw FixtureError.invalidArguments }
       let root = URL(fileURLWithPath: arguments[1], isDirectory: true).resolvingSymlinksInPath()
@@ -37,13 +37,13 @@ struct RegisteredHost {
       } else {
         observer = nil
       }
-      try await run(root: root, register: arguments[0] == "register", observer: observer)
+      try await run(root: root, command: arguments[0], observer: observer)
     default:
       throw FixtureError.invalidArguments
     }
   }
 
-  private static func run(root: URL, register: Bool, observer: StdioTransport?) async throws {
+  private static func run(root: URL, command: String, observer: StdioTransport?) async throws {
     let database = try GatewayDatabase(path: root.appendingPathComponent("host.sqlite").path)
     _ = database.permissionStore(
       counter: FixtureEpochCounter(file: root.appendingPathComponent("fixture-epoch.json")))
@@ -59,23 +59,34 @@ struct RegisteredHost {
     try database.registerManifestProjectsForStartup(configuration.manifestProjects)
     let permissionRuntime = try database.permissionRuntime(platform: platform)
     try await permissionRuntime.ready()
-    if register {
+    switch command {
+    case "register":
       try await registerPlugin(
         root: root, database: database, store: store, permissionRuntime: permissionRuntime,
         configuration: configuration)
       return
+    case "deny-source", "restore-source":
+      try await setSourceAccess(
+        root: root, database: database, permissionRuntime: permissionRuntime,
+        state: command == "deny-source" ? .denied : .granted(.write))
+      return
+    default:
+      break
     }
     let primary = try await makeGateway(
       database: database, platform: platform, configuration: configuration)
     if let observer {
+      let alternate = ProcessInfo.processInfo.environment["CODEX_FIXTURE_SECONDARY"] == "alternate"
       let secondaryGateway = try await makeGateway(
-        database: database, platform: platform, configuration: configuration, role: "observer")
+        database: database, platform: platform, configuration: configuration,
+        role: alternate ? "alternate" : "observer")
       async let secondary: Void = serve(
         secondaryGateway, root: root, configuration: configuration,
-        permissionRuntime: permissionRuntime, role: "observer", transport: observer)
+        permissionRuntime: permissionRuntime, role: alternate ? nil : "observer",
+        transport: observer)
       try await serve(
         primary, root: root, configuration: configuration,
-        permissionRuntime: permissionRuntime, role: "acceptance")
+        permissionRuntime: permissionRuntime, role: alternate ? nil : "acceptance")
       try await secondary
     } else {
       try await serve(
@@ -87,13 +98,23 @@ struct RegisteredHost {
     database: GatewayDatabase, platform: PlatformServices, configuration: GatewayConfiguration,
     role: String? = nil
   ) async throws -> GatewayRuntime {
-    let profile = role.flatMap { GatewayProfileID(rawValue: $0) } ?? configuration.runtime.profileID
+    let environment = ProcessInfo.processInfo.environment
+    let profileName = role == "observer" ? role : environment["CODEX_FIXTURE_PROFILE"]
+    let profile =
+      profileName.flatMap { GatewayProfileID(rawValue: $0) }
+      ?? configuration.runtime.profileID
+    let principal =
+      role == "observer"
+      ? "registered-codex-observer"
+      : role == "alternate" || environment["CODEX_FIXTURE_PRINCIPAL"] == "alternate"
+        ? "registered-codex-alternate"
+        : "registered-codex-fixture"
     let context = ExecutionContext(
       caller: configuration.runtime.caller, profileID: profile,
-      projectID: configuration.runtime.defaultProjectID,
+      projectID: environment["CODEX_FIXTURE_UNBOUND"] == "1"
+        ? nil : configuration.runtime.defaultProjectID,
       transportTrace: .init(transport: "stdio", socketConnectionID: UUID().uuidString),
-      trustedPrincipalID: role == "observer"
-        ? "registered-codex-observer" : "registered-codex-fixture")
+      trustedPrincipalID: principal)
     return try await GatewayRuntime.make(
       configuration: configuration, context: context, database: database, platform: platform,
       bundledPlugins: .init(packages: [], issues: []))
@@ -212,14 +233,10 @@ struct RegisteredHost {
     let review = try GatewayProviderReview(
       package: package, configuration: database.configurationState())
     var permissions = Permissions()
-    let reviewedProjects = configuration.profileGrant(for: configuration.runtime.profileID)
-      .permissions
-    for id in ["primary", "other"] {
-      let project = Permission.project(id)
-      guard let level = reviewedProjects.entries[project] else {
-        throw FixtureError.invalidRegistration
-      }
-      try permissions.set(level, for: project)
+    let projectIDs = try JSONDecoder().decode(
+      [String].self, from: Data(contentsOf: root.appendingPathComponent("provider-projects.json")))
+    for id in projectIDs {
+      try permissions.set(.granted(.write), for: .project(id))
     }
     let approval = try permissionRuntime.service.approveProvider(
       review, permissions: permissions, fullAccess: false, owner: owner,
@@ -233,6 +250,30 @@ struct RegisteredHost {
       "provider_revision": String(approval.revision), "authorization_epoch": epoch.uuidString,
     ]
     print(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self))
+  }
+
+  private static func setSourceAccess(
+    root: URL, database: GatewayDatabase, permissionRuntime: GatewayPermissionRuntime,
+    state: PermissionState
+  ) async throws {
+    let service = permissionRuntime.service
+    let owner = try owner()
+    let view = try service.view(owner: owner)
+    guard let epoch = view.epoch,
+      let previous = view.providers.first(where: { $0.identity == .package("codex") })
+    else { throw FixtureError.invalidRegistration }
+    let package = try PluginPackage.load(at: root.appendingPathComponent("plugin"))
+    let review = try GatewayProviderReview(
+      package: package, configuration: database.configurationState())
+    var permissions = previous.permissions
+    try permissions.set(state, for: .project("primary"))
+    let approval = try service.approveProvider(
+      review, permissions: permissions, fullAccess: false, owner: owner,
+      expectedProviderRevision: previous.revision, expectedRevision: view.revision,
+      expectedEpoch: epoch, editingApproval: true)
+    guard approval.permissions.state(for: .project("primary")) == state
+    else { throw FixtureError.invalidRegistration }
+    try await permissionRuntime.coordinator.reconcile()
   }
 
   private static func runPeer() throws {

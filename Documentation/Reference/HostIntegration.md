@@ -42,6 +42,16 @@ minimum risk, never to reduce a configured restriction or grant access.
 `codex.app.methods.list` provides the same per-method classification for
 configuration review. MCP annotations remain advisory.
 
+The caller needs Plugin use and the Host's project selection and risk checks.
+The four protocol and App Server method catalog tools add no Project minimum
+of their own. The diagnostics snapshot, managed-worktree list, lease list and
+read, and lease cleanup preview require Project read. Worktree provision and
+removal, lease changes, and managed-worktree read require Project write.
+Managed-worktree read can settle a pending Host operation and acquire its
+writer lease. A derived project inherits its source project's authority.
+Other tools use the Host's conservative check against the provider's effective
+sensitive grants, including grants on unrelated targets.
+
 The package contribution and both MCP initialization responses identify the
 `projects-v1` contract. The adapter also checks the host launch context before
 sending lifecycle requests. A missing or mismatched contract produces
@@ -139,8 +149,11 @@ Access.
 
 The host permits 1–1000 requested records and bounds the complete service result.
 Reduce `limit` when the response would exceed the byte limit. Inspection does not
-start Codex or a model. Real vendor/model authentication and GUI permissions are
-separate checks from the host callback protocol.
+start Codex or a model. Cold discovery and reads can initialize adapter storage
+and migrate older unmanaged worktree history. Approval recovery runs through the
+approval tools or before native App Server startup. Real vendor/model
+authentication and GUI permissions are separate checks from the host callback
+protocol.
 
 Use the host's generic tool command with the exported name. The examples assume
 an empty MCP registration prefix; prepend the configured prefix when present.
@@ -180,8 +193,8 @@ another client must be resolved through that client's controls. Never use
 ### Execution or permissions fail
 
 Inspect App Server with `codex.app.status` and Exec with `codex.exec.list`
-independently. The host's `plugins doctor codex` checks package and adapter
-availability. The Codex adapter resolves the vendor CLI when it needs to start
+independently. The host's `plugins doctor codex` inspects configuration, package
+files and adapter availability. The Codex adapter resolves the vendor CLI when it needs to start
 Codex. Verify the configured vendor executable, its model authentication, and
 native configuration, including personal provider, MCP, Skills and hooks
 settings. A slow or broken personal integration can delay startup. Diagnose

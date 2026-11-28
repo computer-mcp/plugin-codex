@@ -40,6 +40,15 @@ class HostAcceptanceTests(unittest.TestCase):
         self.assertEqual(parsed.mode, "fixture")
         self.assertFalse(parsed.output_directory.exists())
 
+    def test_source_mode_uses_a_built_adapter_and_fixture_without_archive_or_vendor(self):
+        built = self.arguments[:4] + self.arguments[6:]
+        parsed = acceptance.parse_arguments(built + ["--mode", "source"])
+        self.assertEqual((parsed.host, parsed.adapter), (self.executable, self.executable))
+        self.assertIsNone(parsed.codex)
+        self.assertFalse(parsed.output_directory.exists())
+        self.invalid(self.arguments + ["--mode", "source"])
+        self.invalid(built + ["--mode", "source", "--archive", str(self.executable)])
+
     def container_arguments(self, revision):
         return ["--mode", "container", "--host-source", str(self.root),
                 "--plugin-revision", revision, "--archive", str(self.executable),
@@ -252,12 +261,13 @@ class HostAcceptanceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             acceptance.observe_worktree_removal(reply(removed, True), "fixture", "child", operation)
 
-    def test_removal_observation_retries_only_source_gateway_configuration_change(self):
+    def test_removal_observation_retries_only_bound_transient_failures(self):
         operation = acceptance.uuid.UUID("91807494-d50c-4d89-9e0a-d17b608ecf66")
 
-        def reply(code="configuration.changed", project="primary", capability="mcp.tools.call"):
+        def reply(code="configuration.changed", project="primary", capability="mcp.tools.call",
+                  message="The gateway configuration changed during preparation."):
             return {"isError": True, "structuredContent": {
-                "error": {"code": code, "message": "The gateway configuration changed during preparation."},
+                "error": {"code": code, "message": message},
                 "gateway_execution": {"project_id": project, "capability_id": capability},
             }}
 
@@ -281,6 +291,18 @@ class HostAcceptanceTests(unittest.TestCase):
                          (None, None))
         with self.assertRaises(RuntimeError):
             host.raw(tool, selector)
+
+        for detail in ("[mcp.request_cancelled] Downstream request was cancelled.",
+                       "MCP server 'codex' request timed out."):
+            interrupted = reply(code="gateway.execution_failed", message=detail)
+            self.assertEqual(acceptance.observe_worktree_removal(interrupted, "fixture", "child", operation),
+                             (operation, None))
+            with self.assertRaises(RuntimeError):
+                acceptance.observe_worktree_removal(interrupted, "fixture", "child", None)
+            with self.assertRaises(RuntimeError):
+                acceptance.observe_worktree_removal(
+                    reply(code="gateway.execution_failed", message=detail, project="sibling"),
+                    "fixture", "child", operation)
 
         for rejected in (reply(code="permission.denied"), reply(code="gateway.execution_failed"),
                          reply(project="sibling"), reply(capability="mcp.tools.list"),

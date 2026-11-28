@@ -2,12 +2,14 @@
 """Accept a packaged adapter through a source-built registered Computer MCP gateway.
 
 Container mode uses a deterministic protocol peer. Fixture mode uses native
-Codex with a private loopback Responses server.
+Codex with a private loopback Responses server. Source mode runs the same
+registered deterministic peer against built fixture and adapter executables.
 Full mode additionally requires authenticated model execution. All host instances,
 workspaces, runtime homes and failure injection targets are private to this run.
 """
 
 import argparse
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -16,6 +18,7 @@ import queue
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -81,11 +84,11 @@ def parse_arguments(arguments=None):
     parser.add_argument("--plugin-revision", help="Container mode: full plugin checkout SHA")
     parser.add_argument("--archive", type=absolute_file, help="Container mode: plugin release ZIP")
     parser.add_argument("--receipt", type=absolute_file, help="Container mode: release ZIP receipt")
-    parser.add_argument("--host", type=executable, help="Native modes: source-built CodexRegisteredHost fixture")
-    parser.add_argument("--adapter", type=executable, help="Native modes: adapter from the verified, relocated archive")
+    parser.add_argument("--host", type=executable, help="Source and native modes: source-built CodexRegisteredHost fixture")
+    parser.add_argument("--adapter", type=executable, help="Source and native modes: built adapter")
     parser.add_argument("--codex", type=executable, help="Native modes: user-installed vendor Codex")
     parser.add_argument("--output-directory", required=True, type=Path, help="New private directory in ignored build output")
-    parser.add_argument("--mode", choices=("container", "fixture", "full"), default="full")
+    parser.add_argument("--mode", choices=("container", "source", "fixture", "full"), default="full")
     parser.add_argument("--auth-file", type=absolute_file, help="Full mode: existing vendor auth.json; copied privately and deleted on exit")
     parser.add_argument("--model", help="Full mode: authenticated model ID")
     parser.add_argument("--timeout-seconds", type=timeout_seconds, default=180)
@@ -101,6 +104,9 @@ def parse_arguments(arguments=None):
             full_revision(options.plugin_revision)
         except ValueError as error:
             parser.error(str(error))
+    elif options.mode == "source":
+        if any(source_inputs) or options.codex or not all((options.host, options.adapter)):
+            parser.error("Source mode requires --host and --adapter")
     elif any(source_inputs) or not all((options.host, options.adapter, options.codex)):
         parser.error("Native modes require --host, --adapter and --codex")
     if options.mode == "full" and (not options.auth_file or not options.model or not options.model.strip()):
@@ -196,16 +202,52 @@ def unwrap(result, indirect=False):
     return result
 
 
+def require_refusal(result, detail):
+    if not result.get("isError"):
+        result = result.get("structuredContent", {}).get("result", result)
+    require(result.get("isError") is True and detail in json.dumps(result), result)
+
+
+def require_admission_refusal(result):
+    error = result.get("structuredContent", {}).get("error", {})
+    require(result.get("isError") is True and error.get("code") in {
+        "permission.required", "permission.denied", "policy.project_denied",
+    } and error.get("call_dispatched", False) is False, result)
+
+
+def domain_rows(*paths, exclude=()):
+    rows = {}
+    for path in paths:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
+            tables = database.execute(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
+            ).fetchall()
+            rows[path] = {
+                table: database.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
+                for (table,) in tables if table not in exclude and table != "grdb_migrations"
+            }
+    return rows
+
+
+def interrupted_mcp_call(error):
+    message = error.get("message")
+    return error.get("code") == "gateway.execution_failed" and isinstance(message, str) and (
+        message.startswith("[mcp.request_cancelled]") or message == "MCP server 'codex' request timed out."
+    )
+
+
 def observe_worktree_removal(result, worktree_id, project, operation_id):
     if isinstance(result, dict) and result.get("isError") is True:
         structured = result.get("structuredContent")
         if isinstance(structured, dict):
             error = structured.get("error")
             execution = structured.get("gateway_execution")
-            # The removal can invalidate the Host's project snapshot during read admission.
-            if (isinstance(error, dict) and error.get("code") == "configuration.changed"
+            # Project refresh can interrupt an observation while the original removal settles.
+            if (isinstance(error, dict)
                     and isinstance(execution, dict) and execution.get("capability_id") == "mcp.tools.call"
-                    and execution.get("project_id") == "primary" and "result" not in structured):
+                    and execution.get("project_id") == "primary" and "result" not in structured
+                    and (error.get("code") == "configuration.changed"
+                         or (operation_id is not None and interrupted_mcp_call(error)))):
                 return operation_id, None
     result = unwrap(result)
     current = result.get("structuredContent", {}).get("result")
@@ -336,6 +378,9 @@ class MCPClient:
         self.send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                 "clientInfo": {"name": "codex-host-acceptance", "version": "1"}})
         self.send("notifications/initialized", {}, notification=True)
+        return self.list_tools()
+
+    def list_tools(self):
         catalog, cursor, seen = {}, None, set()
         for _ in range(100):
             page = self.send("tools/list", {"cursor": cursor} if cursor else {})
@@ -367,6 +412,14 @@ RISKS = {**{"codex.app." + name: "read-only" for name in APP_READ},
 
 
 CONTAINER_RISKS = {
+    "codex.protocol.methods.list": "read-only",
+    "codex.protocol.methods.describe": "read-only",
+    "codex.app.methods.list": "read-only",
+    "codex.app.methods.describe": "read-only",
+    "codex.app.approvals.list": "read-only",
+    "codex.app.approvals.respond": "full-shell",
+    "codex.app.native.thread.loaded.list": "read-only",
+    "codex.exec.list": "read-only",
     "codex.app.status": "read-only",
     "codex.app.thread.loaded.list": "read-only",
     "codex.app.runtimes.cleanup.preview": "read-only",
@@ -375,8 +428,12 @@ CONTAINER_RISKS = {
     "codex.worktree.managed.list": "read-only",
     "codex.worktree.managed.read": "read-only",
     "codex.worktree.leases.list": "read-only",
+    "codex.worktree.leases.read": "read-only",
     "codex.worktree.leases.acquire": "workspace-write",
+    "codex.worktree.leases.heartbeat": "workspace-write",
     "codex.worktree.leases.release": "workspace-write",
+    "codex.worktree.leases.cleanup.preview": "read-only",
+    "codex.worktree.leases.cleanup.perform": "workspace-write",
     "codex.worktree.provision.plan": "workspace-write",
     "codex.worktree.provision.perform": "workspace-write",
     "codex.worktree.remove.plan": "workspace-write",
@@ -385,7 +442,8 @@ CONTAINER_RISKS = {
 
 
 class Host:
-    def __init__(self, fixture, indirect=True, *, with_observer=False, streams=None):
+    def __init__(self, fixture, indirect=True, *, with_observer=False, streams=None,
+                 profile=None, alternate_principal=False, unbound=False):
         self.fixture, self.indirect = fixture, indirect
         self.workspace = "primary"
         fixture.generation += 1
@@ -403,9 +461,18 @@ class Host:
                 self.observer_streams = SimpleNamespace(
                     stdin=os.fdopen(writer, "w"), stdout=os.fdopen(reader))
             try:
+                environment = fixture.environment.copy()
+                if profile:
+                    environment["CODEX_FIXTURE_PROFILE"] = profile
+                if alternate_principal:
+                    environment["CODEX_FIXTURE_PRINCIPAL"] = "alternate"
+                if unbound:
+                    environment["CODEX_FIXTURE_UNBOUND"] = "1"
+                if with_observer == "alternate":
+                    environment["CODEX_FIXTURE_SECONDARY"] = "alternate"
                 self.process = subprocess.Popen(
                     command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
-                    text=True, bufsize=1, env=fixture.environment, cwd=fixture.root, pass_fds=child_fds)
+                    text=True, bufsize=1, env=environment, cwd=fixture.root, pass_fds=child_fds)
             except OSError:
                 if self.observer_streams:
                     self.observer_streams.stdin.close()
@@ -420,9 +487,14 @@ class Host:
         fixture.hosts.append(self)
         self.client = MCPClient(streams, self.evidence, fixture.options.timeout_seconds)
         gateway_catalog = self.client.initialize()
-        downstream_catalog = self.project_catalog()
-        self.catalog = downstream_catalog if indirect else gateway_catalog
-        require(set(fixture.risks) <= self.catalog.keys(), {"missing_tools": sorted(set(fixture.risks) - self.catalog.keys())})
+        self.catalog = gateway_catalog
+        if fixture.project_count:
+            downstream_catalog = self.project_catalog()
+            # An unbound multi-project connection resolves direct names in the
+            # requested project's registry even when the global catalog omits them.
+            self.catalog = downstream_catalog if indirect else downstream_catalog | self.client.list_tools()
+            require(set(fixture.risks) <= self.catalog.keys(),
+                    {"missing_tools": sorted(set(fixture.risks) - self.catalog.keys())})
         require(gateway_catalog["mcp.tools.call"]["inputSchema"]["properties"]["project_id"]["type"] == "string",
                 "Generic dispatch lacks project selection")
 
@@ -444,18 +516,22 @@ class Host:
         result = self.dispatch(name, arguments, timeout)
         return unwrap(result) if self.indirect and not gateway_envelope else result
 
-    def dispatch(self, name, arguments=None, timeout=None):
-        arguments = arguments or {}
+    def dispatch(self, name, arguments=None, timeout=None, *, select_project=True):
+        arguments = dict(arguments or {})
+        project = {"project_id": self.workspace} if select_project else {}
         if self.indirect:
             params = {"name": "mcp.tools.call", "arguments": {"server": "codex", "tool": name,
-                      "project_id": self.workspace, "arguments": arguments}}
+                      **project, "arguments": arguments}}
         else:
-            params = {"name": name, "arguments": dict(arguments, project_id=self.workspace)}
-        self.fixture.last_tool_call = {"tool": name, "project_id": self.workspace}
+            params = {"name": name, "arguments": arguments | project}
+        self.fixture.last_tool_call = {"tool": name, "project_id": project.get("project_id")}
         return self.client.send("tools/call", params, timeout=timeout)
 
     def call(self, name, arguments=None, timeout=None):
-        return unwrap(self.raw(name, arguments, timeout))
+        response = self.raw(name, arguments, timeout)
+        if name.startswith("codex.protocol.") and not response.get("isError"):
+            return response["structuredContent"]
+        return unwrap(response)
 
     def method(self, name, params=None, timeout=None):
         return self.call("methods.call", {"method": name, "params": params or {}}, timeout)
@@ -538,7 +614,7 @@ class Host:
 
 
 class Fixture:
-    def __init__(self, options):
+    def __init__(self, options, *, host_services=True, project_count=2, wildcard=False):
         self.options, self.root = options, options.output_directory.resolve()
         self.root.mkdir(mode=0o700, parents=True)
         self.hosts, self.pids, self.threads, self.steps = [], set(), set(), []
@@ -550,7 +626,11 @@ class Fixture:
         self.authorization = {}
         self.adapter_config = self.root / "adapter.json"
         self.launches = self.root / "launches.jsonl"
-        self.risks = CONTAINER_RISKS if options.mode == "container" else RISKS
+        self.registered_peer = options.mode in {"container", "source"}
+        self.host_services = host_services
+        self.project_count = project_count
+        self.wildcard = wildcard
+        self.risks = CONTAINER_RISKS if self.registered_peer else RISKS
         self.projects = {name: self.root / name for name in ("primary", "other")}
         self.home = self.root / "codex-home"
         self.home.mkdir(mode=0o700)
@@ -567,13 +647,14 @@ class Fixture:
             for key, value in (("user.name", "Acceptance"), ("user.email", "acceptance@example.invalid"),
                                ("commit.gpgsign", "false"), ("core.hooksPath", str(self.root / name / ".git/hooks"))):
                 self.git(["config", key, value], name)
-        if self.options.mode == "container":
-            (self.projects["primary"] / "product.txt").write_text("caller project fixture\n")
-            self.git(["add", "product.txt"])
-            self.git(["commit", "--quiet", "-m", "Fixture base"])
+        if self.registered_peer:
+            for name, marker in (("primary", "caller"), ("other", "sibling")):
+                (self.projects[name] / "product.txt").write_text(f"{marker} project fixture\n")
+                self.git(["add", "product.txt"], name)
+                self.git(["commit", "--quiet", "-m", "Fixture base"], name)
         self.register()
-        if self.options.mode == "container":
-            self.configure_adapter(self.peer, exec_enabled=False)
+        if self.registered_peer:
+            self.configure_adapter(self.peer, exec_enabled=True)
             return
         wrapper = self.package / "bin/configured-codex"
         wrapper.write_text(f'''#!{sys.executable}
@@ -644,8 +725,10 @@ stream_max_retries = 0
 [runtime]
 caller = "local-mcp"
 profile = "acceptance"
-project_id = "primary"
-
+'''
+        if self.project_count:
+            config += 'project_id = "primary"\n'
+        config += '''
 [[profiles]]
 id = "acceptance"
 allowed_callers = ["local-mcp"]
@@ -658,7 +741,7 @@ other = { access = "write", network = "none" }
 [profiles.plugins]
 codex = "use"
 '''
-        if self.options.mode == "container":
+        if self.registered_peer:
             config += '''
 [[profiles]]
 id = "observer"
@@ -672,21 +755,39 @@ other = { access = "write", network = "none" }
 [profiles.plugins]
 codex = "use"
 '''
+            for profile, access in (("scoped", "write"), ("reader", "read")):
+                config += f'''
+[[profiles]]
+id = "{profile}"
+allowed_callers = ["local-mcp"]
+full_access = false
+[profiles.projects]
+primary = {{ access = "{access}", network = "none" }}
+[profiles.plugins]
+codex = "use"
+'''
         config += '''
 [builtin]
 enabled = ["file.read"]
 '''
-        for name in ("primary", "other"):
+        projects = list(self.projects)[:self.project_count]
+        if self.project_count < 2:
+            config = "\n".join(
+                line for line in config.splitlines()
+                if not any(line.startswith(f"{name} = ") for name in self.projects if name not in projects)
+            ) + "\n"
+        for name in projects:
             config += f'''[[projects]]
 id = {q(name)}
 display_name = {q(name)}
 path = {q(str(self.root / name))}
 '''
         (self.root / "host.toml").write_text(config)
+        (self.root / "provider-projects.json").write_text(json.dumps(["*"] if self.wildcard else projects))
         (self.root / "contribution.json").write_text(json.dumps({
-            "registrationID": "codex", "exposure": "gateway" if self.options.mode == "container" else "reexport",
+            "registrationID": "codex", "exposure": "reexport",
             "prefix": "",
-            "hostServices": True, "allowedTools": list(self.risks),
+            "hostServices": self.host_services, "allowedTools": list(self.risks),
             "toolRisks": {name: "project-write" if risk == "workspace-write" else risk
                           for name, risk in self.risks.items()},
         }))
@@ -702,7 +803,7 @@ path = {q(str(self.root / name))}
         (self.root / "registration.json").write_text(json.dumps(self.container, indent=2) + "\n")
         self.home = Path(self.container["home"]) / ".codex"
         self.home.mkdir(mode=0o700)
-        if self.options.mode == "container":
+        if self.registered_peer:
             self.authorization["registration"] = {
                 key: self.container[key] for key in ("manifest_digest", "provider_revision", "authorization_epoch")
             }
@@ -753,6 +854,317 @@ path = {q(str(self.root / name))}
         require(not self.launches.exists(), "Domain lease operations started the vendor")
         host.close()
         self.record("catalog-diagnostics-domain-leases-lazy-start")
+
+    def cold_catalog_and_reads(self):
+        primary, alternate = "registered-codex-fixture", "registered-codex-alternate"
+        lease = None
+        for distinct in (False, True):
+            host = Host(self, alternate_principal=distinct)
+            diagnostic = host.call("codex.diagnostics.snapshot")
+            require(diagnostic["scope"]["principal_id"] == (alternate if distinct else primary),
+                    diagnostic["scope"])
+            current = host.call("codex.worktree.leases.acquire", {"agent_id": "cold-fixture-owner"})
+            if not distinct:
+                lease = current
+            host.close()
+
+        state = Path(self.container["state"]) / "codex-adapter"
+        def scope(*fields):
+            return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+        own = state / "subjects" / scope(primary, "acceptance", "primary") / "codex.sqlite"
+        foreign = state / "subjects" / scope(alternate, "acceptance", "primary") / "codex.sqlite"
+        legacy = state / "codex.sqlite"
+        shutil.copy2(foreign, legacy)
+        index = state / "thread-owners.sqlite"
+        paths = [own, foreign, legacy, index, *sorted((state / "worktree-leases").glob("*.sqlite"))]
+        require(len(paths) == 6, paths)
+        created_at = "2026-01-01 00:00:00.000"
+        expires_at = "2099-01-01 00:00:00.000"
+        for path, principal, records in (
+            (own, primary, {"orphan": "absent-runtime", "live": "fixture-live-runtime"}),
+            (foreign, alternate, {"foreign-canary": "foreign-runtime"}),
+            (legacy, None, {"unbound-canary": "unbound-runtime"}),
+        ):
+            owner = {"workspace_id": "primary", "profile_id": "acceptance", "principal_id": principal}
+            with closing(sqlite3.connect(path)) as database, database:
+                for approval_id, runtime_id in records.items():
+                    database.execute("""
+                        INSERT INTO codexApprovals (
+                          id, upstreamRequestID, kind, risk, state, workspaceID, workspacePath,
+                          runtimeID, correlationID, detailsJSON, proposedActionJSON, createdAt,
+                          expiresAt, ownerJSON
+                        ) VALUES (?, 'n:42', 'file_change', 'workspace-write', 'pending', 'primary',
+                                  ?, ?, 'fixture-approval', '{}', '{}', ?, ?, ?)
+                        """, (approval_id, str(self.projects["primary"]), runtime_id, created_at,
+                              expires_at, json.dumps(owner)))
+                if path == own:
+                    live = {"id": records["live"], "owner": owner, "workspacePath": str(self.projects["primary"]),
+                            "state": "running", "createdAt": 0, "updatedAt": 0,
+                            "process": {"state": "running", "process_id": os.getpid(),
+                                        "parent_process_id": os.getppid(), "termination_escalated": False}}
+                    database.execute("INSERT INTO codexRuntimeLeases VALUES (?, 'primary', 'running', ?, ?)",
+                                     (live["id"], created_at, json.dumps(live)))
+                    database.execute(
+                        "INSERT INTO codexThreadOwnership (threadID, workspaceID, workspacePath, runtimeID, "
+                        "state, createdAt, updatedAt, ownerJSON) VALUES (?, 'primary', ?, ?, 'loaded', ?, ?, ?)",
+                        ("fixture-owned-thread", str(self.projects["primary"]), live["id"],
+                         created_at, created_at, json.dumps(owner)))
+                    history = {"id": "history-fixture", "state": "active", "principal_id": primary,
+                               "profile_id": "acceptance"}
+                    database.execute("INSERT INTO codexManagedWorktrees VALUES (?, 'primary', ?, 'active', ?, ?)",
+                                     (history["id"], "history-project", created_at, json.dumps(history)))
+                    database.execute("DELETE FROM grdb_migrations WHERE identifier = 'codex-projects-v1-history'")
+        with closing(sqlite3.connect(index)) as database, database:
+            database.execute("INSERT INTO threadOwners VALUES (?, ?, ?)",
+                             (scope(str(self.home)), "fixture-owned-thread", scope(primary, "acceptance", "primary")))
+
+        before = domain_rows(*paths, exclude=("codexManagedWorktrees",))
+        history_rows = domain_rows(own, foreign, legacy)
+        prior_history = history_rows[own]["codexManagedWorktrees"]
+        for indirect in (False, True):
+            host = Host(self, indirect=indirect)
+            for prefix in ("codex.protocol", "codex.app"):
+                host.call(prefix + ".methods.list")
+                host.call(prefix + ".methods.describe", {"method": "thread/loaded/list"})
+            snapshot = host.call("codex.diagnostics.snapshot")
+            require(snapshot["host_diagnostics_available"] and snapshot["state_storage"]["unbound_history_available"],
+                    snapshot)
+            require({row["id"] for row in snapshot["pending_approvals"]} == {"orphan", "live"}, snapshot)
+            require(snapshot["unmanaged_history"] == [history | {"state": "unmanaged", "previous_state": "active"}],
+                    snapshot["unmanaged_history"])
+            host.call("codex.worktree.managed.list")
+            require(host.call("codex.worktree.leases.read", {"lease_id": lease["id"]}) == lease, lease)
+            host.call("codex.worktree.leases.cleanup.preview")
+            host.close()
+            require(domain_rows(*paths, exclude=("codexManagedWorktrees",)) == before,
+                    "Cold catalog, read or disconnect changed domain rows")
+            migrated = domain_rows(*paths)[own]["codexManagedWorktrees"]
+            require(migrated[0][:5] == (*prior_history[0][:3], "unmanaged", prior_history[0][4]), migrated)
+            require(json.loads(migrated[0][5]) == snapshot["unmanaged_history"][0], migrated)
+            prior_history = migrated
+            require(domain_rows(foreign, legacy) == {path: history_rows[path] for path in (foreign, legacy)},
+                    "Cold history migration changed an unrelated partition")
+            require(not (self.home / "vendor.json").exists(), "Cold observation started the peer")
+
+        host = Host(self)
+        result = host.call("approvals.list")
+        require({row["id"]: row["state"] for row in result["approvals"]} ==
+                {"orphan": "interrupted", "live": "pending"}, result)
+        # The response endpoint may carry a stronger Host floor. The runtime test
+        # exercises its broker after reconciliation with the same interrupted state.
+        host.close()
+        after = domain_rows(*paths, exclude=("codexManagedWorktrees",))
+        require({path: after[path] for path in paths if path != own} ==
+                {path: before[path] for path in paths if path != own}, "Recovery changed a separate partition")
+        require({table: rows for table, rows in after[own].items() if table != "codexApprovals"} ==
+                {table: rows for table, rows in before[own].items() if table != "codexApprovals"},
+                "Recovery changed unrelated records")
+        require(after[own]["codexApprovals"][1] == before[own]["codexApprovals"][1],
+                "Recovery changed the live approval")
+        require(not (self.home / "vendor.json").exists(), "Approval recovery started the peer")
+        self.record("cold-discovery-scoped-history-migration-and-lazy-approval-recovery")
+
+    def catalog_permissions(self):
+        catalog = "codex.protocol.methods.list"
+        read = "codex.diagnostics.snapshot"
+        write = "codex.worktree.leases.acquire"
+        for indirect in (False, True):
+            host = Host(self, indirect=indirect, profile="reader", unbound=True)
+            host.call(catalog)
+            require(host.call(read)["scope"]["project_id"] == "primary", "Wrong read scope")
+            require_admission_refusal(host.dispatch(write, {"agent_id": "reader"}))
+            require_refusal(host.dispatch(catalog, select_project=False),
+                            "policy.project_required" if indirect else "gateway.tool_unknown")
+            host.close()
+
+            host = Host(self, indirect=indirect, profile="scoped", unbound=True)
+            host.call(catalog)
+            for name in ("codex.app.status", "codex.app.native.thread.loaded.list", "codex.exec.list"):
+                require_admission_refusal(host.dispatch(name))
+            if indirect:
+                host.select_project("other")
+                require_admission_refusal(host.dispatch(read))
+            else:
+                host.workspace = "other"
+                require_refusal(host.dispatch(read), "gateway.tool_unknown")
+            host.close()
+        require(not (self.home / "vendor.json").exists(), "Catalog, read or refused call started the peer")
+        self.record("direct-and-forwarded-tool-requirements-and-conservative-fallback")
+
+    def project_selection(self):
+        name = "codex.protocol.methods.list"
+        for indirect in (False, True):
+            host = Host(self, indirect=indirect, profile="scoped", unbound=True)
+            response = host.dispatch(name, select_project=False)
+            if self.project_count:
+                catalog = unwrap(response) if indirect else response
+                require(catalog["structuredContent"]["methods"], catalog)
+                require(response["structuredContent"]["gateway_execution"]["project_id"] == "primary", response)
+            else:
+                require_refusal(response, "policy.project_required" if indirect else "gateway.tool_unknown")
+            host.close()
+        require(not (self.home / "vendor.json").exists(), "Project selection started the peer")
+        self.record("catalog-single-project-inferred" if self.project_count else "catalog-no-project-refused")
+
+    def callbacks_disabled(self):
+        host = Host(self, profile="scoped", unbound=True)
+        host.call("codex.protocol.methods.list")
+        snapshot = host.call("codex.diagnostics.snapshot")
+        require(snapshot["scope"]["principal_id"] == "registered-codex-fixture"
+                and snapshot["scope"]["profile_id"] == "scoped"
+                and snapshot["scope"]["project_id"] == "primary"
+                and snapshot["persistence_available"]
+                and snapshot["state_storage"]["scope"] == "authorization_subject"
+                and snapshot["host_diagnostics_available"] is False
+                and snapshot["recent_tool_audits"] is None, snapshot)
+        host.call("codex.worktree.leases.list")
+        host.close()
+        state = Path(self.container["state"]) / "codex-adapter"
+        require(len(list(state.glob("subjects/*/codex.sqlite"))) == 1
+                and len(list(state.glob("worktree-leases/*.sqlite"))) == 1
+                and not (state / "codex.sqlite").exists(), state)
+        require(not (self.home / "vendor.json").exists(), "Local reads started the peer")
+        self.record("callback-disabled-subject-storage-and-passive-local-reads")
+
+    def wildcard_fallback(self):
+        # This profile holds concrete write grants for all currently registered projects.
+        host = Host(self)
+        host.call("codex.protocol.methods.list")
+        require(host.call("codex.diagnostics.snapshot")["host_diagnostics_available"], "Host callback unavailable")
+        require_admission_refusal(host.dispatch("codex.app.status"))
+        host.close()
+        require(not (self.home / "vendor.json").exists(), "Wildcard fallback started the peer")
+        self.record("concrete-caller-grants-do-not-cover-provider-wildcard")
+
+    def scoped_worktree_permissions(self):
+        source_tool = "codex.worktree."
+        selector = lambda worktree: {"managed_worktree_id": worktree["id"]}
+        denied_path = self.projects["other"] / "sibling-inventory-canary"
+        path = str(denied_path)
+        self.git(["worktree", "add", "--detach", path])
+        a = Host(self, profile="scoped", unbound=True, with_observer="alternate")
+        b = Host(self, streams=a.observer_streams)
+        a_scope = a.call("codex.diagnostics.snapshot")["scope"]
+        b_scope = b.call("codex.diagnostics.snapshot")["scope"]
+        require(a_scope["profile_id"] == b_scope["profile_id"] == "scoped"
+                and a_scope["principal_id"] != b_scope["principal_id"], [a_scope, b_scope])
+        inventory = a.call(source_tool + "managed.list")["host_response"]["structuredContent"]["result"]
+        require(path not in json.dumps(inventory)
+                and any(row.get("unavailable") == "Path access denied."
+                        and all(row.get(key) is None for key in ("path", "project_id", "worktree_id"))
+                        for row in inventory["worktrees"]), inventory)
+        self.git(["worktree", "remove", path])
+        require_admission_refusal(a.client.send("tools/call", {
+            "name": "file.read", "arguments": {"project_id": "other", "path": "product.txt"}
+        }))
+        require((self.projects["other"] / "product.txt").read_text() == "sibling project fixture\n",
+                "Sibling canary changed")
+
+        parent = a.call(source_tool + "leases.acquire", {"agent_id": "scoped-parent"})
+        provision = {"name": "scoped-child", "agent_id": "scoped-child", "parent_lease_id": parent["id"]}
+        plan = a.call(source_tool + "provision.plan", provision)
+        prior = self.git(["worktree", "list", "--porcelain"])
+        require_refusal(b.dispatch(source_tool + "leases.read", {"lease_id": parent["id"]}), "Unknown Codex worktree lease")
+        require_refusal(b.dispatch(source_tool + "provision.plan", provision), "active source parent lease")
+        require_refusal(b.dispatch(source_tool + "provision.perform", plan["perform_arguments"]), "Unknown Computer MCP-managed worktree")
+        require(a.call(source_tool + "managed.read", selector(plan)) == plan
+                and self.git(["worktree", "list", "--porcelain"]) == prior, "Foreign call changed the source")
+
+        worktree = a.call(source_tool + "provision.perform", plan["perform_arguments"])
+        child = worktree["project_id"]
+        checkout = Path(worktree["resolved"]["path"])
+        require(checkout.resolve().is_relative_to(self.root / "worktrees"), worktree)
+        self.projects[child] = checkout
+        b.close()
+        a.close()
+        a = Host(self, profile="scoped", unbound=True, with_observer="alternate")
+        b = Host(self, streams=a.observer_streams)
+        a.select_project(child)
+        b.select_project(child)
+        checked = a.call(source_tool + "managed.read", selector(worktree))
+        reread = a.call(source_tool + "managed.read", selector(worktree))
+        leases = a.call(source_tool + "leases.list")["leases"]
+        require(checked == reread and checked["operation_id"] == worktree["operation_id"]
+                and [row["id"] for row in leases] == [worktree["lease"]["lease_id"]], [checked, leases])
+        lease = leases[0]
+        mutation = {"lease_id": lease["id"], "expected_revision": lease["revision"]}
+        prior = self.git(["worktree", "list", "--porcelain"])
+        for name, arguments, detail in (
+            ("managed.read", selector(worktree), "Unknown Computer MCP-managed worktree"),
+            ("remove.plan", selector(worktree), "Unknown Computer MCP-managed worktree"),
+            ("leases.heartbeat", mutation, "Unknown Codex worktree lease"),
+            ("leases.release", mutation | {"reason": "fixture"}, "Unknown Codex worktree lease"),
+            ("leases.acquire", {"agent_id": "alternate", "parent_lease_id": parent["id"],
+                                "mode": "isolated_worktree"}, "parent_lease_id"),
+        ):
+            require_refusal(b.dispatch(source_tool + name, arguments), detail)
+        require(a.call(source_tool + "leases.read", {"lease_id": lease["id"]}) == lease
+                and self.git(["worktree", "list", "--porcelain"]) == prior, "Foreign call changed the child")
+        lease = a.call(source_tool + "leases.heartbeat", mutation)
+        a.call(source_tool + "leases.release", {
+            "lease_id": lease["id"], "expected_revision": lease["revision"], "reason": "scoped acceptance",
+        })
+        linked = a.call(source_tool + "leases.acquire", {
+            "agent_id": "scoped-linked", "parent_lease_id": parent["id"], "mode": "isolated_worktree",
+        })
+        require(linked["id"] != lease["id"] and linked["parentLeaseID"] == parent["id"]
+                and linked["managedWorktreeID"] == worktree["id"]
+                and linked["creationOperationID"] == worktree["operation_id"], linked)
+        a.call(source_tool + "leases.release", {
+            "lease_id": linked["id"], "expected_revision": linked["revision"], "reason": "linked lease verified",
+        })
+        removal = a.call(source_tool + "remove.plan", selector(worktree))
+        require_refusal(b.dispatch(source_tool + "remove.perform", removal["perform_arguments"]),
+                        "Unknown Computer MCP-managed worktree")
+        require(a.call(source_tool + "managed.read", selector(worktree))["revision"] == removal["revision"]
+                and checkout.exists() and self.git(["worktree", "list", "--porcelain"]) == prior,
+                "Foreign removal changed the child or its plan")
+        b.close()
+        a.close()
+
+        reader = Host(self, profile="reader", unbound=True)
+        reader.select_project(child)
+        require_admission_refusal(reader.dispatch(source_tool + "managed.read", selector(worktree)))
+        require_admission_refusal(reader.dispatch(source_tool + "remove.perform", removal["perform_arguments"]))
+        reader.close()
+
+        def change_source_access(command):
+            subprocess.run([str(self.options.host), command, str(self.root)], check=True,
+                           cwd=self.root, env=self.environment, timeout=self.options.timeout_seconds)
+
+        change_source_access("deny-source")
+        try:
+            a = Host(self, profile="scoped", unbound=True)
+            a.select_project(child)
+            require_admission_refusal(a.dispatch(source_tool + "remove.perform", removal["perform_arguments"]))
+            a.close()
+            require(checkout.exists() and self.git(["worktree", "list", "--porcelain"]) == prior,
+                    "Child selection substituted for provider source write")
+        finally:
+            change_source_access("restore-source")
+
+        a = Host(self, profile="scoped", unbound=True)
+        a.select_project(child)
+        response = a.dispatch(source_tool + "remove.perform", removal["perform_arguments"])
+        a.select_project("primary")
+        error = response.get("structuredContent", {}).get("error", {})
+        if response.get("isError") and interrupted_mcp_call(error):
+            operation_id = None
+            def observe():
+                nonlocal operation_id
+                result = a.dispatch(source_tool + "managed.read", selector(worktree))
+                operation_id, completed = observe_worktree_removal(result, worktree["id"], child, operation_id)
+                return completed
+            removed = wait_until(observe, self.options.timeout_seconds, "Scoped removal settlement")
+        else:
+            removed = unwrap(response, indirect=True)
+        require(removed["state"] == "removed" and not checkout.exists(), removed)
+        a.call(source_tool + "leases.release", {"lease_id": parent["id"],
+               "expected_revision": parent["revision"], "reason": "scoped acceptance complete"})
+        a.close()
+        require(not (self.home / "vendor.json").exists(), "Worktree domain operations started the peer")
+        self.record("scoped-source-child-lineage-and-independent-authority")
 
     def directories(self):
         host = Host(self)
@@ -1033,10 +1445,7 @@ path = {q(str(self.root / name))}
         require(plan["state"] == "removal_planned", plan)
         response = host.dispatch("codex.worktree.remove.perform", plan["perform_arguments"])
         error = response.get("structuredContent", {}).get("error", {})
-        message = error.get("message", "")
-        reply_lost = (response.get("isError") and error.get("code") == "gateway.execution_failed"
-                      and (message.startswith("[mcp.request_cancelled]")
-                           or message == "MCP server 'codex' request timed out."))
+        reply_lost = response.get("isError") and interrupted_mcp_call(error)
         if not reply_lost:
             removed = unwrap(response, indirect=True)
         host.select_project("primary")
@@ -1145,9 +1554,30 @@ path = {q(str(self.root / name))}
         self.record("caller-revocation-isolated-and-durable-provider-revocation-terminated-peer")
 
     def registered_container(self):
+        self.catalog_permissions()
+        self.scoped_worktree_permissions()
+        for name, check, settings in (
+            ("cold", "cold_catalog_and_reads", {}),
+            ("single-project", "project_selection", {"project_count": 1}),
+            ("no-project", "project_selection", {"project_count": 0}),
+            ("callbacks-disabled", "callbacks_disabled", {"host_services": False}),
+            ("wildcard", "wildcard_fallback", {"wildcard": True}),
+        ):
+            options = SimpleNamespace(**vars(self.options))
+            options.output_directory = self.root / "registered-scenarios" / name
+            scenario = Fixture(options, **settings)
+            scenario.steps = self.steps
+            try:
+                scenario.setup()
+                getattr(scenario, check)()
+            finally:
+                self.last_tool_call = scenario.last_tool_call
+                require(not (errors := scenario.cleanup()), errors)
+        self.registered_restart_and_revocation()
+
+    def registered_restart_and_revocation(self):
         marker = "caller project fixture\n"
         sibling = "sibling project fixture\n"
-        (self.root / "other/product.txt").write_text(sibling)
         vendor_receipt = self.home / "vendor.json"
         prior_vendor = None
         for generation in (1, 2):
@@ -1317,7 +1747,7 @@ path = {q(str(self.root / name))}
                 roots = {str((self.root / name).resolve()) for name in ("primary", "other")}
                 if not all(str(Path(entry["cwd"]).resolve()) in roots for entry in entries):
                     errors.append("Vendor launched outside selected workspaces")
-            if self.options.mode == "container" and (self.home / "vendor.json").is_file():
+            if self.registered_peer and (self.home / "vendor.json").is_file():
                 self.vendor_receipt()
         except Exception as error:
             errors.append(f"Launch receipts: {error}")
@@ -1346,6 +1776,7 @@ def run(options, provenance=None):
                   MODEL_SOURCE, REGISTERED_HOST_SOURCE)}}
     if provenance:
         report["source_acceptance"] = provenance
+    if fixture.registered_peer:
         report["authorization"] = fixture.authorization
     try:
         fixture.setup()
@@ -1353,7 +1784,7 @@ def run(options, provenance=None):
             result = subprocess.run([str(getattr(options, key)), "--version"], text=True, capture_output=True,
                                     timeout=10, check=True, env=fixture.environment)
             report["binaries"][key]["version"] = result.stdout.strip()
-        if options.mode == "container":
+        if fixture.registered_peer:
             fixture.registered_container()
         else:
             fixture.catalog_and_diagnostics()
@@ -1394,7 +1825,7 @@ def run(options, provenance=None):
             report["binary_digests_unchanged"] = False
             report["cleanup_errors"].append(f"Binary digest verification: {error}")
         report["passed"] = report["passed"] and not report["cleanup_errors"] and report["binary_digests_unchanged"]
-        if options.mode == "container" and not report["passed"] and last_tool_call is not None:
+        if fixture.registered_peer and not report["passed"] and last_tool_call is not None:
             report["last_tool_call"] = last_tool_call
         (fixture.root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"passed": report["passed"], "mode": options.mode,

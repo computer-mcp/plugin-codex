@@ -25,7 +25,9 @@ It is not an official-source or publisher signature.
 No artifact is uploaded or installed automatically.
 
 The distributed archive, `codex-plugin-macos-arm64.zip`, is for Apple silicon
-(`arm64`) Macs. Packaging requires the built adapter to match the declared
+(`arm64`) Macs. The manifest also declares Intel (`x86_64`) compatibility.
+An Intel archive and runtime acceptance are separate from this distribution.
+Packaging requires the built adapter to match the declared
 platform and architecture.
 The archive carries the repository's exact manifest bytes; its `platform_paths`
 selects the executable. The manifest's `minimum_host` declares the required
@@ -105,8 +107,9 @@ whole settings object. Setting `args` to null follows package defaults, while
 an empty array starts the adapter in protocol-inspection mode. App changes and
 CLI changes use the same host transaction and stale-revision protection.
 
-Use `plugins doctor codex` to check package files and adapter availability.
-The adapter resolves the vendor CLI when starting Codex. Model authentication
+Use `plugins doctor codex` to inspect saved configuration, package files and
+adapter availability. The adapter resolves the vendor CLI when starting Codex.
+Sign in through the vendor's own login flow. Model authentication
 and workflow readiness are separate checks. Host launch metadata binds the
 workspace and read-only boundary when serving through Computer MCP.
 

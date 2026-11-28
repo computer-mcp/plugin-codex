@@ -125,7 +125,8 @@ struct CodexLaunchContext: Sendable {
     return CodexAppServerProvider(
       appServer: LiveCodexAppServerRuntime(
         configuration: configuration, workspaceURL: workspaceURL, owner: owner, database: database,
-        dynamicToolDispatcher: hostTools, threadOwnerIndex: threadOwnerIndex),
+        dynamicToolDispatcher: hostTools, threadOwnerIndex: threadOwnerIndex,
+        hostBound: hostServiceContract != nil),
       owner: owner, database: database, workspaceURL: workspaceURL,
       recentThreadReader: .live(),
       localControlAllowed: localControlAllowed,
