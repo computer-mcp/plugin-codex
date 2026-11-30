@@ -24,8 +24,11 @@ each file and archive SHA-256, platform, architecture and build configuration.
 It is not an official-source or publisher signature.
 No artifact is uploaded or installed automatically.
 
-The repository manifest declares `codex-plugin-macos-arm64.zip`. Packaging
-requires the built adapter to match the declared platform and architecture.
+The distributed archive, `codex-plugin-macos-arm64.zip`, is for Apple silicon
+(`arm64`) Macs. The manifest also declares Intel (`x86_64`) compatibility.
+An Intel archive and runtime acceptance are separate from this distribution.
+Packaging requires the built adapter to match the declared
+platform and architecture.
 The archive carries the repository's exact manifest bytes; its `platform_paths`
 selects the executable. The manifest's `minimum_host` declares the required
 Computer MCP version. Official GitHub installation verifies the archive
@@ -79,8 +82,7 @@ and set startup arguments to individual values:
       "allowAnyTool": true,
       "hostServices": true,
       "args": [
-        "--config", "/absolute/path/to/codex.json",
-        "--state-directory", "/absolute/path/to/adapter-state"
+        "--config", "/absolute/path/to/codex.json"
       ]
     }
   }
@@ -93,8 +95,10 @@ remain separate host decisions. `hostServices` delegates the current connection'
 scope over a private inherited MCP endpoint, not local-admin authority; leave it
 false for an adapter that does not require callbacks. See
 [host integration](HostIntegration.md). The configuration file contains the existing
-Codex settings described in the root manual; `CODEX_HOME` selects vendor state
-through the registered environment. Never put credentials in arguments.
+Codex settings described in the root manual. The host must allow the adapter
+to read the configuration file. The provider container holds adapter records
+under `$XDG_STATE_HOME/codex-adapter` and vendor state under `$HOME/.codex` by
+default. Never put credentials in arguments.
 
 For the CLI, save the settings JSON and use `plugins configure codex
 --settings-file /absolute/path/settings.json --expected-revision REVISION`.
@@ -103,10 +107,11 @@ whole settings object. Setting `args` to null follows package defaults, while
 an empty array starts the adapter in protocol-inspection mode. App changes and
 CLI changes use the same host transaction and stale-revision protection.
 
-Use `plugins doctor codex` for package/file checks. A successful report is not
-a model-authentication or complete-workflow readiness claim. Discovery itself
-does not launch Codex. Host launch metadata binds the workspace and read-only
-boundary when serving through Computer MCP.
+Use `plugins doctor codex` to inspect saved configuration, package files and
+adapter availability. The adapter resolves the vendor CLI when starting Codex.
+Sign in through the vendor's own login flow. Model authentication
+and workflow readiness are separate checks. Host launch metadata binds the
+workspace and read-only boundary when serving through Computer MCP.
 
 ## Stop, update, roll back and remove
 

@@ -73,12 +73,16 @@ final class CodexAppServerRuntimeTests {
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o700], ofItemAtPath: executable.path)
     }
+    let database = try CodexDatabase(inMemory: ())
     let runtime = LiveCodexAppServerRuntime(
-      configuration: CodexConfig(enabled: true, executable: executable.path), workspaceURL: root)
+      configuration: CodexConfig(enabled: true, executable: executable.path), workspaceURL: root,
+      database: database, hostBound: true)
     await assertThrowsErrorAsync(
       try await runtime.call(method: "thread/loaded/list", params: .object([:])))
     let status = await runtime.status()
+    #expect(try database.codexRuntimeLease(id: runtime.runtimeID)?.state == "failed")
     await runtime.shutdown()
+    #expect(try database.codexRuntimeLease(id: runtime.runtimeID)?.state == "stopped")
     #expect(status.objectValue?["connection_state"] == .string("failed"))
     #expect(status.objectValue?["last_error"]?.stringValue?.isEmpty == false)
   }
@@ -908,8 +912,10 @@ final class CodexAppServerRuntimeTests {
     }
   }
 
-  @Test
-  func testPendingApprovalBecomesInterruptedAndCannotBeReplayedAfterRestart() async throws {
+  @Test(arguments: [false, true])
+  func testPendingApprovalBecomesInterruptedAndCannotBeReplayedAfterRestart(
+    hostBound: Bool
+  ) async throws {
     let fixture = try AppServerProcessFixture()
     defer { fixture.remove() }
     try fixture.configureFileApproval(grantRoot: fixture.directory.path)
@@ -924,7 +930,13 @@ final class CodexAppServerRuntimeTests {
     #expect(interrupted.state == .interrupted)
     #expect(interrupted.resolvedAt != nil)
     try? FileManager.default.removeItem(at: fixture.approvalRequestFile)
-    let replacement = fixture.makeRuntime(database: database)
+    try database.saveCodexApproval(pending)
+    let replacement = fixture.makeRuntime(database: database, hostBound: hostBound)
+    if hostBound {
+      #expect(try database.codexApproval(id: pending.id)?.state == .pending)
+      _ = try await replacement.call(method: "thread/loaded/list", params: .object([:]))
+    }
+    #expect(try database.codexApproval(id: pending.id)?.state == .interrupted)
     let record = try await replacement.approval(id: pending.id)
       .objectValue?["approval"]?.objectValue
     #expect(record?["state"] == .string("interrupted"))
@@ -955,7 +967,7 @@ final class CodexAppServerRuntimeTests {
 
       // A different adapter process sees the durable lease, but not this process-local directory.
       CodexRuntimeDirectory.shared.unregister(id: owning.runtimeID)
-      let observer = fixture.makeRuntime(database: reopened)
+      let observer = fixture.makeRuntime(database: reopened, hostBound: true)
       do {
         #expect(try reopened.codexApproval(id: pending.id)?.state == .pending)
         let visible = try await observer.approval(id: pending.id)
@@ -966,6 +978,7 @@ final class CodexAppServerRuntimeTests {
         #expect(try reopened.codexApproval(id: pending.id)?.state == .pending)
         #expect(!FileManager.default.fileExists(atPath: fixture.approvalResponseLog.path))
         await observer.shutdown()
+        #expect(try reopened.codexRuntimeLease(id: observer.runtimeID) == nil)
         CodexRuntimeDirectory.shared.register(owning, id: owning.runtimeID)
       } catch {
         await observer.shutdown()
@@ -1721,6 +1734,7 @@ struct AppServerProcessFixture {
     approvalTimeoutSeconds: Int = 300,
     database: CodexDatabase? = nil,
     workspaceID: String? = "fixture-workspace",
+    hostBound: Bool = false,
     dynamicToolDispatcher: (any CodexHostTools)? = nil
   ) -> LiveCodexAppServerRuntime {
     LiveCodexAppServerRuntime(
@@ -1744,7 +1758,7 @@ struct AppServerProcessFixture {
         tunnelInstanceID: nil,
         tunnelProfileID: nil
       ),
-      database: database, dynamicToolDispatcher: dynamicToolDispatcher
+      database: database, dynamicToolDispatcher: dynamicToolDispatcher, hostBound: hostBound
     )
   }
 

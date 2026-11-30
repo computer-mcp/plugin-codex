@@ -298,6 +298,7 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
   private let createdAt = Date()
   nonisolated let owner: CodexRuntimeOwner?
   private let database: CodexDatabase?
+  private let hostBound: Bool
   private let dynamicToolDispatcher: (any CodexHostTools)?
   private var connection: CodexAppServerConnection?
   private var processTransport: ManagedCodexAppServerTransport?
@@ -357,12 +358,14 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
     database: CodexDatabase? = nil,
     dynamicToolDispatcher: (any CodexHostTools)? = nil,
     threadOwnerIndex: CodexThreadOwnerIndex? = nil,
+    hostBound: Bool = false,
     maxOutputBytes: Int = 1_048_576
   ) {
     self.configuration = configuration
     self.workspaceURL = workspaceURL.standardizedFileURL
     self.owner = owner
     self.database = database
+    self.hostBound = hostBound
     self.dynamicToolDispatcher = dynamicToolDispatcher
     self.threadOwnerIndex = threadOwnerIndex
     self.outputBounds = CodexOutputBounds(maxOutputBytes: maxOutputBytes)
@@ -370,15 +373,23 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
       capacity: configuration.maxEventsPerSession,
       maxOutputBytes: maxOutputBytes
     )
-    for var record in (try? database?.codexApprovals(limit: 5_000)) ?? []
+    for record in (try? database?.codexApprovals(limit: 5_000)) ?? []
     where Self.isApprovalVisible(record, to: owner) {
-      if record.state == .pending, Self.isApprovalOwnerGone(record, database: database) {
-        record.state = .interrupted
-        record.resolvedAt = Date()
-        record.resolutionReason = "The owning runtime is no longer active."
-        try? database?.saveCodexApproval(record)
+      if !hostBound, record.state == .pending,
+        Self.isApprovalOwnerGone(record, database: database), let database
+      {
+        do {
+          let current = try database.interruptPendingCodexApproval(
+            record, at: Date(), reason: "The owning runtime is no longer active.")
+          approvalRecords[record.id] = current.flatMap {
+            Self.isApprovalVisible($0, to: owner) ? $0 : nil
+          }
+        } catch {
+          approvalRecords[record.id] = record
+        }
+      } else {
+        approvalRecords[record.id] = record
       }
-      approvalRecords[record.id] = record
     }
     CodexRuntimeDirectory.shared.register(self, id: runtimeID)
   }
@@ -1341,6 +1352,12 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
       return
     }
     isShutdown = true
+    if hostBound, connectionState == "idle" {
+      connectionState = "stopped"
+      shutdownReason = reason
+      unregisterIfDrained()
+      return
+    }
     for work in serverRequestWork.values { work.task?.cancel() }
     let retiredGeneration = connectionGeneration
     shutdownReason = reason
@@ -1412,10 +1429,15 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
       return connection
     }
     await recheckProcessCleanup()
+    guard !isShutdown else { throw CancellationError() }
+    if let connection { return connection }
     guard unconfirmedTransport == nil, lastProcessSnapshot?.cleanupConfirmed != false else {
       throw CodexToolError.disabled(
         "codex.app.cleanup_unconfirmed: The previous owned process group has not been confirmed gone."
       )
+    }
+    if hostBound, connectionState == "idle" {
+      try reconcileOrphanedApprovals()
     }
     connectionState = "starting"
     shutdownReason = nil
@@ -1899,10 +1921,8 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
           "codex.app.approval_owner_unavailable: The recorded owner is still alive or could not be verified. Respond through its owning adapter connection."
         )
       }
-      record.state = .interrupted
-      record.resolvedAt = Date()
-      record.resolutionReason = "The live App Server request is no longer available."
-      try persistApproval(record)
+      try interruptApproval(
+        record, at: Date(), reason: "The live App Server request is no longer available.")
       throw CodexApprovalBrokerError.unavailableAfterRestart(id)
     }
     if record.expiresAt <= Date() {
@@ -1980,6 +2000,17 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
   }
 
   private func reconcileApprovalRecords() async throws {
+    try reconcileOrphanedApprovals()
+    let now = Date()
+    for (id, record) in approvalRecords
+    where record.runtimeID == runtimeID && record.state == .pending && record.expiresAt <= now {
+      if approvalTimeoutTasks[id]?.isCancelled != false {
+        await timeoutApproval(id: id)
+      }
+    }
+  }
+
+  private func reconcileOrphanedApprovals() throws {
     if let database {
       for record in try database.codexApprovals(limit: 5_000)
       where Self.isApprovalVisible(record, to: owner) {
@@ -1988,22 +2019,10 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
     }
     let now = Date()
     for id in approvalRecords.keys.sorted() {
-      guard var record = approvalRecords[id], record.state == .pending else { continue }
-      if let task = approvalTimeoutTasks[id], !task.isCancelled {
-        continue
-      }
-      if record.runtimeID == runtimeID, pendingApprovalHandles[id] != nil {
-        if record.expiresAt <= now {
-          await timeoutApproval(id: id)
-        }
-        continue
-      }
-      if Self.isApprovalOwnerGone(record, database: database) {
-        record.state = .interrupted
-        record.resolvedAt = now
-        record.resolutionReason = "The owning runtime is no longer active."
-        try persistApproval(record)
-      }
+      guard let record = approvalRecords[id], record.state == .pending,
+        record.runtimeID != runtimeID, Self.isApprovalOwnerGone(record, database: database)
+      else { continue }
+      try interruptApproval(record, at: now, reason: "The owning runtime is no longer active.")
     }
   }
 
@@ -2012,7 +2031,7 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
     reason: String
   ) async {
     for id in pendingApprovalHandles.keys.sorted() {
-      guard var record = approvalRecords[id], let handle = pendingApprovalHandles[id] else {
+      guard let record = approvalRecords[id], let handle = pendingApprovalHandles[id] else {
         continue
       }
       try? await resolve(
@@ -2020,14 +2039,28 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
         timedOut: false,
         connection: connection
       )
-      record.state = .interrupted
-      record.resolvedAt = Date()
-      record.decision = .string("cancel")
-      record.resolutionReason = reason
-      try? persistApproval(record)
+      try? interruptApproval(record, at: Date(), reason: reason, decision: .string("cancel"))
       approvalTimeoutTasks.removeValue(forKey: id)?.cancel()
     }
     pendingApprovalHandles.removeAll()
+  }
+
+  private func interruptApproval(
+    _ approval: CodexApprovalRecord, at now: Date, reason: String, decision: JSONValue? = nil
+  ) throws {
+    if let database {
+      let current = try database.interruptPendingCodexApproval(
+        approval, at: now, reason: reason, decision: decision)
+      approvalRecords[approval.id] = current.flatMap {
+        Self.isApprovalVisible($0, to: owner) ? $0 : nil
+      }
+    } else if var current = approvalRecords[approval.id], current.state == .pending {
+      current.state = .interrupted
+      current.resolvedAt = now
+      current.resolutionReason = reason
+      if let decision { current.decision = decision }
+      approvalRecords[approval.id] = current
+    }
   }
 
   private func persistApproval(_ record: CodexApprovalRecord) throws {
@@ -2494,8 +2527,7 @@ actor LiveCodexAppServerRuntime: CodexAppServerRuntimeProtocol {
   ) {
     guard let database else { return }
     let now = Date()
-    let previous = try? database.codexRuntimeLeases(limit: 5_000)
-      .first(where: { $0.id == runtimeID })
+    let previous = try? database.codexRuntimeLease(id: runtimeID)
     let record = CodexRuntimeLeaseRecord(
       id: runtimeID,
       owner: owner,

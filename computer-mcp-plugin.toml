@@ -4,11 +4,41 @@ version = "0.1.0"
 plugin_api = 1
 description = 'Codex execution and protocol inspection through standard MCP.'
 
+[[permissions]]
+id = "project"
+access = "write"
+purpose = "Edit approved projects, manage writer leases, and create and remove Host-managed worktrees."
+
+[sandbox]
+network = { level = "custom", hosts = ["api.openai.com", "chatgpt.com", "auth.openai.com"], include_trusted = false }
+purpose = "Connect Codex to OpenAI model endpoints and the ChatGPT sign-in service."
+
 [[mcp]]
 id = 'app-server'
 transport = 'stdio'
+host_service_contract = "projects-v1"
 executable = { platform_paths = { macos = 'bin/codex-mcp-adapter' } }
 capabilities = ['tools']
+
+[mcp.tool_requirements]
+"codex.protocol.methods.list" = { project = "none" }
+"codex.protocol.methods.describe" = { project = "none" }
+"codex.app.methods.list" = { project = "none" }
+"codex.app.methods.describe" = { project = "none" }
+"codex.diagnostics.snapshot" = { project = "read" }
+"codex.worktree.managed.list" = { project = "read" }
+"codex.worktree.leases.list" = { project = "read" }
+"codex.worktree.leases.read" = { project = "read" }
+"codex.worktree.leases.cleanup.preview" = { project = "read" }
+"codex.worktree.provision.plan" = { project = "write" }
+"codex.worktree.provision.perform" = { project = "write" }
+"codex.worktree.remove.plan" = { project = "write" }
+"codex.worktree.remove.perform" = { project = "write" }
+"codex.worktree.managed.read" = { project = "write" }
+"codex.worktree.leases.acquire" = { project = "write" }
+"codex.worktree.leases.heartbeat" = { project = "write" }
+"codex.worktree.leases.release" = { project = "write" }
+"codex.worktree.leases.cleanup.perform" = { project = "write" }
 
 [compatibility]
 minimum_host = '0.1.0'

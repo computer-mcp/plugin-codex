@@ -152,7 +152,7 @@ enum CodexThreadOwnershipReconciliation {
     runtimeID: String
   ) throws -> Bool {
     guard let database else { return false }
-    let lease = try database.codexRuntimeLeases(limit: 5_000).first { $0.id == runtimeID }
+    let lease = try database.codexRuntimeLease(id: runtimeID)
     return codexRuntimeProcessMayExist(lease?.process?.processID)
       || codexRuntimeProcessMayExist(lease?.process?.supervisorProcessID)
   }
