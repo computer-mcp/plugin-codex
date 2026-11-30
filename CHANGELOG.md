@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.1.0 — 2026-11-30
+
 ### Added
+
+- Codex can use Host-managed project worktrees for isolated work. The adapter tracks writer leases and exposes diagnostics for managed operations.
 
 - Public-host runtime acceptance for the packaged adapter and installed Codex,
   including native permissions, lifecycle recovery, thread handoff, authenticated
