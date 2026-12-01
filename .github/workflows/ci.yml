@@ -16,9 +16,13 @@ jobs:
     timeout-minutes: 60
     outputs:
       interop: ${{ steps.interop.outputs.required }}
+    defaults:
+      run:
+        working-directory: plugin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          path: plugin
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
@@ -36,9 +40,9 @@ jobs:
         with:
           repository: computer-mcp/computer-mcp
           ref: ${{ steps.smoke-host.outputs.revision }}
-          path: .agent/smoke-host
+          path: host
           persist-credentials: false
-      - uses: ./.agent/smoke-host/.github/actions/provision-plugin-smoke
+      - uses: ./host/.github/actions/provision-plugin-smoke
       - name: Validate and package the plugin
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -69,8 +73,8 @@ jobs:
         with:
           name: codex-plugin-macos-arm64-${{ github.sha }}
           path: |
-            dist/codex-plugin-macos-arm64.zip
-            dist/receipt.json
+            plugin/dist/codex-plugin-macos-arm64.zip
+            plugin/dist/receipt.json
           if-no-files-found: error
           retention-days: 14
 
