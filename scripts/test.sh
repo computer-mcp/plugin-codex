@@ -16,8 +16,10 @@ node scripts/import-schema.mjs --check
 /usr/bin/swift format lint --strict --recursive Package.swift Sources Tests
 # These assertions measure wall-clock behavior on the current machine.
 timing_tests='incompleteHostStartupHasABoundedAndJoinedExit|testLargePersistedThreadReadIsBoundedAndPaginatesWithoutOverlap'
-/usr/bin/swift test --disable-automatic-resolution --no-parallel --filter "$timing_tests"
-/usr/bin/swift test --skip-build --disable-automatic-resolution --skip "$timing_tests"
+# Keep SwiftPM's test plan separate from the release packaging build.
+unit_build="$PWD/.build/plugin-tests"
+/usr/bin/swift test --scratch-path "$unit_build" --disable-automatic-resolution --no-parallel --filter "$timing_tests"
+/usr/bin/swift test --scratch-path "$unit_build" --skip-build --disable-automatic-resolution --skip "$timing_tests"
 python3 scripts/check-host.py --help >/dev/null
 python3 -m unittest discover -s Tests -p 'test_*.py'
 python3 scripts/check-workflow.py --check-release-workflow

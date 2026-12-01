@@ -79,4 +79,3 @@ class MCPClient:
             require(cursor not in seen, "Cyclic tool catalog")
             seen.add(cursor)
         raise RuntimeError("Unbounded tool catalog")
-
