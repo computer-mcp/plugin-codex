@@ -98,9 +98,7 @@ jobs:
           git init "$host_checkout"
           git -C "$host_checkout" fetch --no-tags --depth=1 https://github.com/computer-mcp/computer-mcp.git "$host_revision"
           git -C "$host_checkout" checkout --detach FETCH_HEAD
-          python3 scripts/check-host.py --mode container --host-source "$host_checkout" \
-            --plugin-revision "$GITHUB_SHA" --archive "$PWD/dist/codex-plugin-macos-arm64.zip" \
-            --receipt "$PWD/dist/receipt.json" --output-directory "$PWD/.build/host-acceptance"
+          bash scripts/test-interop.sh "$host_checkout" "$host_revision" "$PWD/.build/host-acceptance" "$PWD/dist"
       - name: Record registered Host acceptance
         if: always()
         run: |
