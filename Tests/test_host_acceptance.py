@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check-host.py"
+sys.path.insert(0, str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location("host_acceptance", SCRIPT)
 acceptance = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acceptance)
@@ -212,7 +214,6 @@ class HostAcceptanceTests(unittest.TestCase):
         calls = {
             "catalog_permissions": "catalog",
             "plugin_use_permissions": "plugin-use",
-            "cold_catalog_and_reads": "cold",
             "callbacks_disabled": "callbacks-disabled",
             "wildcard_fallback": "wildcard",
         }

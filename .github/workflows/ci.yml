@@ -14,6 +14,8 @@ jobs:
   package:
     runs-on: macos-latest
     timeout-minutes: 60
+    outputs:
+      interop: ${{ steps.interop.outputs.required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -24,50 +26,57 @@ jobs:
           python-version: '3.13'
       - name: Install dependency gate tooling
         run: brew install jq ripgrep
-      - name: Validate Swift package
+      - name: Validate and package the plugin
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python3 scripts/version.py check
           if [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ && "$BASE_COMMIT" != 0000000000000000000000000000000000000000 ]]; then
             python3 scripts/version.py check --base "$BASE_COMMIT"
           fi
-          /usr/bin/swift --version
-          /usr/bin/swift package resolve
-          git diff --exit-code -- Package.resolved
-          scripts/verify-swift-codex-release-gate.sh
-          node --test Tests/schema-import.test.mjs
-          node scripts/import-schema.mjs --check
-          /usr/bin/swift format lint --strict --recursive Package.swift Sources Tests
-          /usr/bin/swift build --build-tests --disable-automatic-resolution
-      - name: Run Swift tests
-        timeout-minutes: 10
+          scripts/test.sh dist
+      - name: Determine whether exact-pair interop is required
+        id: interop
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          /usr/bin/sw_vers
-          /usr/sbin/sysctl -n hw.logicalcpu
-          /usr/bin/swift test --skip-build --disable-automatic-resolution --no-parallel &
-          test_pid=$!
-          for ((elapsed = 0; elapsed < 60; elapsed++)); do
-            if ! /bin/kill -0 "$test_pid" 2>/dev/null; then break; fi
-            /bin/sleep 1
-          done
-          if /bin/kill -0 "$test_pid" 2>/dev/null; then
-            /bin/ps -p "$test_pid" -o pid=,ppid=,etime=,comm= || true
-            for process_id in $(/usr/bin/pgrep -P "$test_pid" || true); do
-              process_command=$(/bin/ps -p "$process_id" -o comm= || true)
-              case "$process_command" in
-                *swiftpm-testing*) /usr/bin/sample "$process_id" 1 || true ;;
+          required=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            required=false
+            git diff --no-renames --name-only -z "$PR_BASE" "$GITHUB_SHA" > .build/interop-paths
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                Documentation/*|README.md|CONTRIBUTING.md|CHANGELOG.md) ;;
+                *) required=true; break ;;
               esac
-            done
+            done < .build/interop-paths
           fi
-          wait "$test_pid"
-      - name: Validate package ownership and publication
-        run: |
-          python3 scripts/check-host.py --help
-          python3 -m unittest discover -s Tests -p 'test_*.py' -v
-          python3 scripts/check-workflow.py --check-release-workflow
-      - name: Build relocatable adapter and receipt
-        run: python3 scripts/package.py --output dist --configuration release
+          echo "Exact-pair interop required: $required"
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: codex-plugin-macos-arm64-${{ github.sha }}
+          path: |
+            dist/codex-plugin-macos-arm64.zip
+            dist/receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
+  interop:
+    needs: package
+    if: needs.package.outputs.interop == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: codex-plugin-macos-arm64-${{ github.sha }}
+          path: dist
       - name: Accept the release archive against the pinned Host source
         run: |
           host_revision=$(cat .github/computer-mcp-host.sha)
@@ -86,18 +95,11 @@ jobs:
           if [[ -f "$report" ]]; then
             cat "$report"
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: codex-plugin-macos-arm64-${{ github.sha }}
-          path: |
-            dist/codex-plugin-macos-arm64.zip
-            dist/receipt.json
-          if-no-files-found: error
-          retention-days: 14
 
   validate:
     if: always()
-    needs: [package]
+    needs: [package, interop]
     uses: computer-mcp/github-workflows/.github/workflows/result.yml@fd25fcface41732fda099017c6945912366fc7c1
     with:
       needs-json: ${{ toJSON(needs) }}
+      optional-jobs: ${{ needs.package.outputs.interop == 'false' && '["interop"]' || '[]' }}

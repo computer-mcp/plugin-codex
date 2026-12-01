@@ -215,35 +215,40 @@ struct CodexManagedWorktreeTests {
     let leaseID = try #require(created["lease"]?.objectValue?["lease_id"]?.stringValue)
     let lease = try #require(try fixture.child.codexWorktreeLease(id: leaseID))
     try fixture.release(lease, in: fixture.child)
-    #expect(throws: CodexManagedWorktreeError.self) {
-      try fixture.manager.planRemoval(id: id, force: true)
-    }
-    let plan = try fixture.childManager.planRemoval(id: id, force: true)
-    let arguments = try #require(plan.objectValue?["perform_arguments"]?.objectValue)
-    let revision = try #require(arguments["expected_revision"]?.intValue)
+    let selector: [String: JSONValue] = ["managed_worktree_id": .string(id)]
+    let planInputs = selector.merging(["force": .bool(true)]) { _, force in force }
     let ids = newIDs()
-    var changed = arguments
-    changed["force"] = .bool(false)
-    await #expect(throws: CodexManagedWorktreeError.self) {
-      try await fixture.childManager.perform(
-        id: id, action: .remove, revision: revision, arguments: changed, invocation: metadata(ids))
+    try await withMCPClient(fixture.provider()) { client in
+      let refused = try await call(client, "codex.worktree.remove.plan", planInputs)
+      #expect(refused.isError == true)
     }
-    #expect(throws: CodexWorktreeLeaseError.self) {
-      try fixture.acquire(
-        in: fixture.child, scope: fixture.childScope, agent: "racer", parent: fixture.parent.id)
+    try await withMCPClient(fixture.provider(child: true)) { client in
+      let plan = try result(await call(client, "codex.worktree.remove.plan", planInputs))
+      let arguments = try #require(plan["perform_arguments"]?.objectValue)
+      var changed = arguments
+      changed["force"] = .bool(false)
+      let altered = try await call(client, "codex.worktree.remove.perform", changed, ids: ids)
+      #expect(altered.isError == true)
+      let competing = try await call(
+        client, "codex.worktree.leases.acquire",
+        [
+          "agent_id": .string("racer"), "parent_lease_id": .string(fixture.parent.id),
+          "mode": .string("isolated_worktree"),
+        ])
+      #expect(competing.isError == true)
+      await fixture.host.capture(try CodexHostInvocation.digest(arguments), action: .remove)
+      await fixture.host.loseNextRemovalReply()
+      let removal = try await call(client, "codex.worktree.remove.perform", arguments, ids: ids)
+      #expect(removal.isError == true)
+      let pending = try result(removal)
+      #expect(pending["state"] == .string("removing"))
+      #expect(pending["operation_id"] == .string(ids.operationID.uuidString))
     }
-    let digest = try CodexHostInvocation.digest(arguments)
-    await fixture.host.capture(digest, action: .remove)
-    await fixture.host.loseNextRemovalReply()
-    let removal = try await fixture.childManager.perform(
-      id: id, action: .remove, revision: revision, arguments: arguments, invocation: metadata(ids))
-    #expect(removal.isError == true)
-    #expect(try result(removal)["state"] == .string("removing"))
-    let recovered = try #require(try fixture.source.hostWorktree(id: id, in: fixture.sourceScope))
-    #expect(recovered.1?.ids == ids)
-    let settled = try result(await fixture.manager.read(recovered.0, operation: recovered.1))
-    #expect(settled["state"] == .string("removed"))
-    #expect(settled["operation_id"] == .string(ids.operationID.uuidString))
+    try await withMCPClient(fixture.provider()) { client in
+      let settled = try result(await call(client, "codex.worktree.managed.read", selector))
+      #expect(settled["state"] == .string("removed"))
+      #expect(settled["operation_id"] == .string(ids.operationID.uuidString))
+    }
     #expect(
       await fixture.host.callbacks.suffix(3) == [
         "inspect-invocation", "remove", "inspect-operation",
@@ -311,10 +316,12 @@ private final class WorktreeFixture: Sendable {
     worktreeOwner(project: project, principal: principal)
   }
 
-  func provider() -> CodexAppServerProvider {
+  func provider(child: Bool = false) -> CodexAppServerProvider {
     .init(
-      appServer: FakeAppServerRuntime(), owner: owner(project: "source"), database: source,
-      workspaceURL: root, recentThreadReader: nil, localControlAllowed: true, projectServices: host)
+      appServer: FakeAppServerRuntime(), owner: owner(project: child ? "child" : "source"),
+      database: child ? self.child : source,
+      workspaceURL: child ? URL(fileURLWithPath: childPath) : root,
+      recentThreadReader: nil, localControlAllowed: true, projectServices: host)
   }
 
   func plan() throws -> (String, [String: JSONValue]) {
