@@ -17,8 +17,20 @@ import tomllib
 import uuid
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+HOST_SMOKE_CASE = REPOSITORY / "Tests/Fixtures/HostSmoke.json"
 sys.path.insert(0, str(REPOSITORY / "scripts"))
 from mcp_client import MCPClient, require
+
+
+def check_protocol_description(host, scenario):
+    call = scenario["call"]
+    actual = host(call["tool"], call["arguments"])
+    expected = scenario["expected"]["structuredContent"]["result"]["structuredContent"]
+    for key, value in expected.items():
+        if key == "request_schema":
+            require(value.items() <= actual[key].items(), actual[key])
+        else:
+            require(actual[key] == value, {key: actual[key]})
 
 
 class PackagedAdapter:
@@ -175,7 +187,7 @@ def domain_rows(*paths, exclude=()):
     return rows
 
 
-def cold_catalog_and_reads(adapter):
+def cold_catalog_and_reads(adapter, smoke_case):
     primary, alternate = "package-codex-fixture", "package-codex-alternate"
     state = adapter.state / "codex-adapter"
 
@@ -247,7 +259,8 @@ def cold_catalog_and_reads(adapter):
         with adapter.connect() as host:
             for prefix in ("codex.protocol", "codex.app"):
                 host(prefix + ".methods.list")
-                host(prefix + ".methods.describe", {"method": "thread/loaded/list"})
+            check_protocol_description(host, smoke_case)
+            host("codex.app.methods.describe", smoke_case["call"]["arguments"])
             snapshot = host("codex.diagnostics.snapshot")
             require(snapshot["host_diagnostics_available"] and snapshot["state_storage"]["unbound_history_available"],
                     snapshot)
@@ -286,8 +299,8 @@ def cold_catalog_and_reads(adapter):
 
 
 
-def check_adapter(adapter):
-    cold_catalog_and_reads(adapter)
+def check_adapter(adapter, smoke_case):
+    cold_catalog_and_reads(adapter, smoke_case)
     with adapter.connect() as call:
         loaded = call("codex.app.thread.loaded.list")
         require(loaded["data"] == ["packaged-vendor-thread"], loaded)
@@ -315,10 +328,11 @@ def check_archive(output):
         "--destination", str(package),
     ], check=True, timeout=30)
     manifest = tomllib.loads((package / "computer-mcp-plugin.toml").read_text())
-    contribution, = [item for item in manifest["mcp"] if item["id"] == "app-server"]
+    smoke_case = json.loads(HOST_SMOKE_CASE.read_text(encoding="utf-8"))
+    contribution, = [item for item in manifest["mcp"] if item["id"] == smoke_case["call"]["component"]]
     require(contribution["transport"] == "stdio", contribution)
     executable = package / contribution["executable"]["platform_paths"]["macos"]
-    check_adapter(PackagedAdapter(root, executable, contribution["host_service_contract"]))
+    check_adapter(PackagedAdapter(root, executable, contribution["host_service_contract"]), smoke_case)
 
 
 if __name__ == "__main__":

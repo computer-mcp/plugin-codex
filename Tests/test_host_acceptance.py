@@ -61,6 +61,7 @@ class HostAcceptanceTests(unittest.TestCase):
         arguments = self.container_arguments("a" * 40)
         options = acceptance.parse_arguments(arguments)
         self.assertEqual(options.host_source, self.root)
+        self.assertIsNone(options.host_revision)
         self.assertIsNone(options.host)
         self.assertIsNone(options.adapter)
         self.assertIsNone(options.codex)
@@ -72,6 +73,25 @@ class HostAcceptanceTests(unittest.TestCase):
         self.invalid(self.container_arguments("main"))
         self.invalid(self.container_arguments("a" * 39))
         self.invalid(self.container_arguments("0" * 40))
+
+    def test_explicit_host_revision_is_container_only_and_replaces_the_default_pin(self):
+        plugin = "a" * 40
+        host = "b" * 40
+        for invalid in ("master", "", "B" * 40, "0" * 40):
+            self.invalid(self.container_arguments(plugin) + ["--host-revision", invalid])
+        self.invalid(self.arguments + ["--mode", "fixture", "--host-revision", host])
+        source = self.arguments[:4] + self.arguments[6:]
+        self.invalid(source + ["--mode", "source", "--host-revision", host])
+        options = acceptance.parse_arguments(self.container_arguments(plugin) + ["--host-revision", host])
+        with patch.object(acceptance, "HOST_PIN", self.root / "absent-pin"), \
+                patch.object(acceptance, "checked_revision", side_effect=[host, plugin]) as checkout:
+            with self.assertRaises(json.JSONDecodeError):
+                acceptance.prepare_pinned_host(options)
+        self.assertEqual(checkout.call_args_list, [
+            call(self.root, host, "Host"),
+            call(acceptance.REPOSITORY, plugin, "Plugin"),
+        ])
+        self.assertFalse(options.output_directory.exists())
 
     def test_pin_rejects_missing_malformed_or_mismatched_source_before_build(self):
         with patch.object(acceptance, "HOST_PIN", self.root / "host.sha"), \

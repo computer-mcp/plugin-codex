@@ -1,0 +1,30 @@
+{
+  "call": {
+    "kind": "mcp",
+    "component": "app-server",
+    "tool": "codex.protocol.methods.describe",
+    "arguments": {
+      "method": "thread/loaded/list"
+    }
+  },
+  "expected": {
+    "isError": false,
+    "structuredContent": {
+      "result": {
+        "isError": false,
+        "structuredContent": {
+          "method": "thread/loaded/list",
+          "channel": "stable",
+          "direction": "ClientRequest",
+          "requires_params": true,
+          "request_schema": {
+            "type": "object"
+          }
+        }
+      },
+      "gateway_execution": {
+        "capability_id": "mcp.tools.call"
+      }
+    }
+  }
+}

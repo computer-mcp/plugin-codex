@@ -67,6 +67,7 @@ class PackageOwnershipTests(unittest.TestCase):
                 command.assert_not_called()
             self.assertFalse((root / "output").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS exclusive publication")
     def test_package_preserves_manifest_bytes_in_archive_and_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -204,6 +205,7 @@ class PackageOwnershipTests(unittest.TestCase):
                 self.assertEqual(list(root.glob("codex-package-*")), [])
                 self.assertEqual(outside.read_bytes(), b"user owned")
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS exclusive publication")
     def test_package_does_not_replace_destination_created_during_build(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -287,6 +289,7 @@ class PackageOwnershipTests(unittest.TestCase):
                 package.copy_tree(source, root / "target")
             self.assertFalse((root / "target").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS exclusive publication")
     def test_exclusive_publication_preserves_every_existing_destination(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

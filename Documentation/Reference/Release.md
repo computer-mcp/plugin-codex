@@ -95,6 +95,9 @@ ZIP and receipt, then exercises the relocated manifest's stdio contribution
 with a deterministic App Server and an inherited Host-service MCP fixture.
 These cases cover cold discovery, scoped storage, historical migration, lazy
 approval recovery, and startup and shutdown of an owned vendor process.
+The same suite uses the prebuilt Host at the committed pin to install the ZIP,
+enable its stdio contribution and check the public response defined in
+[`HostSmoke.json`](../../Tests/Fixtures/HostSmoke.json).
 
 The package job uploads the release ZIP and native receipt as the commit-named
 candidate artifact. The interop job downloads those same bytes. It runs on
@@ -120,6 +123,10 @@ python3 scripts/check-host.py \
   --receipt "$PWD/dist/receipt.json" \
   --output-directory "$PWD/.build/host-acceptance"
 ```
+
+Host CI can pass `--host-revision FULL_SHA` to test its exact candidate against
+this plugin. The driver still requires a clean Host checkout at that SHA and
+a clean plugin checkout at `--plugin-revision`.
 
 The driver checks both Git checkouts, exports Host source into the new output
 directory, and builds the registered fixture and execution bootstrap against

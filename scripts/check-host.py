@@ -77,7 +77,8 @@ def timeout_seconds(value):
 
 def parse_arguments(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host-source", type=checkout_directory, help="Container mode: clean checkout at the committed Host pin")
+    parser.add_argument("--host-source", type=checkout_directory, help="Container mode: clean Host checkout")
+    parser.add_argument("--host-revision", help="Container mode: full Host checkout SHA (defaults to the committed Host pin)")
     parser.add_argument("--plugin-revision", help="Container mode: full plugin checkout SHA")
     parser.add_argument("--archive", type=absolute_file, help="Container mode: plugin release ZIP")
     parser.add_argument("--receipt", type=absolute_file, help="Container mode: release ZIP receipt")
@@ -93,12 +94,15 @@ def parse_arguments(arguments=None):
     root = options.output_directory
     if not root.is_absolute() or root.exists() or root.is_symlink():
         parser.error("--output-directory must be a new absolute path")
-    source_inputs = (options.host_source, options.plugin_revision, options.archive, options.receipt)
+    required_source = (options.host_source, options.plugin_revision, options.archive, options.receipt)
+    source_inputs = (*required_source, options.host_revision is not None)
     if options.mode == "container":
-        if not all(source_inputs) or any((options.host, options.adapter, options.codex)):
+        if not all(required_source) or any((options.host, options.adapter, options.codex)):
             parser.error("Container mode requires --host-source, --plugin-revision, --archive and --receipt")
         try:
             full_revision(options.plugin_revision)
+            if options.host_revision is not None:
+                full_revision(options.host_revision)
         except ValueError as error:
             parser.error(str(error))
     elif options.mode == "source":
@@ -135,7 +139,7 @@ def checked_revision(directory, expected, label):
 
 
 def prepare_pinned_host(options):
-    pin = full_revision(HOST_PIN.read_text(encoding="ascii").strip())
+    pin = options.host_revision or full_revision(HOST_PIN.read_text(encoding="ascii").strip())
     require(options.host_source != REPOSITORY, "Host and plugin require separate checkouts")
     host_revision = checked_revision(options.host_source, pin, "Host")
     plugin_revision = checked_revision(REPOSITORY, options.plugin_revision, "Plugin")

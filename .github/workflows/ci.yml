@@ -26,6 +26,19 @@ jobs:
           python-version: '3.13'
       - name: Install dependency gate tooling
         run: brew install jq ripgrep
+      - name: Read the pinned Host revision
+        id: smoke-host
+        run: |
+          revision=$(cat .github/computer-mcp-host.sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ && "$revision" != 0000000000000000000000000000000000000000 ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: computer-mcp/computer-mcp
+          ref: ${{ steps.smoke-host.outputs.revision }}
+          path: .agent/smoke-host
+          persist-credentials: false
+      - uses: ./.agent/smoke-host/.github/actions/provision-plugin-smoke
       - name: Validate and package the plugin
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
