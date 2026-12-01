@@ -18,12 +18,21 @@ node scripts/import-schema.mjs --check
 timing_tests='incompleteHostStartupHasABoundedAndJoinedExit|testLargePersistedThreadReadIsBoundedAndPaginatesWithoutOverlap'
 # Keep SwiftPM's test plan separate from the release packaging build.
 unit_build="$PWD/.build/plugin-tests"
-/usr/bin/swift test --scratch-path "$unit_build" --disable-automatic-resolution --no-parallel --filter "$timing_tests"
-/usr/bin/swift test --scratch-path "$unit_build" --skip-build --disable-automatic-resolution --skip "$timing_tests"
+echo "Swift test build and wall-clock assertions"
+time -p /usr/bin/swift test --scratch-path "$unit_build" --disable-automatic-resolution --no-parallel --filter "$timing_tests"
 python3 scripts/check-host.py --help >/dev/null
 python3 -m unittest discover -s Tests -p 'test_*.py'
 python3 scripts/check-workflow.py --check-release-workflow
-echo "Release ZIP build and packaging"
-time -p python3 scripts/package.py --output "$output" --configuration release
-echo "Relocated adapter contract tests"
-time -p python3 Tests/PackagedAdapter.py "$output"
+
+(
+  echo "Release ZIP build and packaging"
+  time -p python3 scripts/package.py --output "$output" --configuration release
+  echo "Relocated adapter contract tests"
+  time -p python3 Tests/PackagedAdapter.py "$output"
+) &
+packaging=$!
+echo "Remaining Swift tests"
+test_status=0
+time -p /usr/bin/swift test --scratch-path "$unit_build" --skip-build --disable-automatic-resolution --skip "$timing_tests" || test_status=$?
+wait "$packaging"
+exit "$test_status"
