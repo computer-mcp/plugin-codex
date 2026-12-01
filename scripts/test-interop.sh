@@ -8,6 +8,8 @@ if [[ $# == 4 ]]; then
   package=$4
 else
   package="$evidence-package"
+  /usr/bin/swift package resolve
+  git diff --exit-code -- Package.resolved
   python3 scripts/package.py --output "$package" --configuration release
 fi
 exec python3 scripts/check-host.py --mode container --host-source "$host" --host-revision "$revision" \
