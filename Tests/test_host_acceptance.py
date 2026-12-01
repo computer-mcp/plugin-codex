@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -202,6 +203,58 @@ class HostAcceptanceTests(unittest.TestCase):
                     self.assertEqual(report["last_tool_call"], {"tool": tool, "project_id": project})
                 else:
                     self.assertNotIn("last_tool_call", report)
+
+    def test_registered_cases_overlap_in_private_roots_and_report_the_failing_call(self):
+        options = acceptance.parse_arguments(self.container_arguments("a" * 40))
+        fixture = acceptance.Fixture(options)
+        scoped_started = threading.Event()
+        restart_started = threading.Event()
+        calls = {
+            "catalog_permissions": "catalog",
+            "plugin_use_permissions": "plugin-use",
+            "cold_catalog_and_reads": "cold",
+            "callbacks_disabled": "callbacks-disabled",
+            "wildcard_fallback": "wildcard",
+        }
+
+        def finish(case):
+            self.assertEqual(case.root.parent, fixture.root / "registered-scenarios")
+            self.assertEqual(case.environment["HOME"], str(case.root))
+            self.assertEqual(case.projects["primary"], case.root / "primary")
+            case.steps.append(case.root.name)
+
+        def scoped(case):
+            scoped_started.set()
+            self.assertTrue(restart_started.wait(5))
+            case.last_tool_call = {"tool": "codex.worktree.managed.read", "project_id": "primary"}
+            raise RuntimeError("observation failed")
+
+        def restart():
+            restart_started.set()
+            self.assertTrue(scoped_started.wait(5))
+            fixture.steps.append("restart")
+
+        def select(case):
+            self.assertEqual(case.project_count, int(case.root.name == "single-project"))
+            finish(case)
+
+        with contextlib.ExitStack() as stack:
+            for check in calls:
+                stack.enter_context(patch.object(acceptance.Fixture, check, finish))
+            setup = stack.enter_context(patch.object(acceptance.Fixture, "setup", autospec=True))
+            cleanup = stack.enter_context(patch.object(acceptance.Fixture, "cleanup", autospec=True, return_value=[]))
+            stack.enter_context(patch.object(acceptance.Fixture, "scoped_worktree_permissions", scoped))
+            stack.enter_context(patch.object(acceptance.Fixture, "project_selection", select))
+            stack.enter_context(patch.object(fixture, "registered_restart_and_revocation", restart))
+            with self.assertRaisesRegex(RuntimeError, "^scoped: observation failed$"):
+                fixture.registered_container()
+        expected = {*calls.values(), "single-project", "no-project", "scoped"}
+        self.assertEqual({args[0].root.name for args, _ in setup.call_args_list}, expected)
+        self.assertEqual({args[0].root.name for args, _ in cleanup.call_args_list}, expected)
+        self.assertCountEqual(fixture.steps, (expected - {"scoped"}) | {"restart"})
+        self.assertEqual(fixture.last_tool_call, {
+            "tool": "codex.worktree.managed.read", "project_id": "primary",
+        })
 
     def test_directory_errors_with_expected_cwd_stop_before_apps(self):
         fixture = acceptance.Fixture(acceptance.parse_arguments(self.arguments + ["--mode", "fixture"]))

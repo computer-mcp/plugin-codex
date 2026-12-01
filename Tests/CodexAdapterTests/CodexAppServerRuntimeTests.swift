@@ -561,9 +561,8 @@ final class CodexAppServerRuntimeTests {
   func testConcurrentRequestsRemainRunningUntilEveryRequestCompletes() async throws {
     let fixture = try AppServerProcessFixture()
     defer { fixture.remove() }
-    try Data().write(to: fixture.delayLoadedThreadsFile)
-    // Keep the retry boundary above the fixture's two serialized one-second replies;
-    // this test observes request accounting rather than timeout retirement.
+    try Data().write(to: fixture.holdLoadedThreadsFile)
+    defer { try? FileManager.default.removeItem(at: fixture.holdLoadedThreadsFile) }
     let runtime = fixture.makeRuntime(requestTimeoutSeconds: 10)
 
     async let first = runtime.call(method: "thread/loaded/list", params: .object([:]))
@@ -578,6 +577,7 @@ final class CodexAppServerRuntimeTests {
     let concurrentStatus = await runtime.status().objectValue
     #expect(concurrentStatus?["current_request_state"] == .string("running"))
     #expect(concurrentStatus?["current_request_count"] == .number(2))
+    try FileManager.default.removeItem(at: fixture.holdLoadedThreadsFile)
     _ = try await (first, second)
     let completedStatus = await runtime.status().objectValue
     #expect(completedStatus?["current_request_state"] == .string("idle"))
@@ -722,9 +722,8 @@ final class CodexAppServerRuntimeTests {
       try await runtime.approvals(state: CodexApprovalState.pending.rawValue, limit: 10)
         .objectValue?["approvals"] == .array([])
     )
-    _ = await requestTask.value
-
     await runtime.shutdown()
+    _ = await requestTask.value
   }
 
   @Test
@@ -1523,7 +1522,7 @@ struct AppServerProcessFixture {
   let hangRequestReceivedFile: URL
   let hangTurnStartFile: URL
   let hangInitializeFile: URL
-  let delayLoadedThreadsFile: URL
+  let holdLoadedThreadsFile: URL
   let approvalRequestFile: URL
   let approvalResponseLog: URL
   let closeInputAfterApprovalRequestFile: URL
@@ -1542,7 +1541,7 @@ struct AppServerProcessFixture {
     hangRequestReceivedFile = directory.appendingPathComponent("hang-request-received")
     hangTurnStartFile = directory.appendingPathComponent("hang-turn-start")
     hangInitializeFile = directory.appendingPathComponent("hang-initialize")
-    delayLoadedThreadsFile = directory.appendingPathComponent("delay-loaded-threads")
+    holdLoadedThreadsFile = directory.appendingPathComponent("hold-loaded-threads")
     approvalRequestFile = directory.appendingPathComponent("approval-request.json")
     approvalResponseLog = directory.appendingPathComponent("approval-response.log")
     closeInputAfterApprovalRequestFile = directory.appendingPathComponent(
@@ -1639,9 +1638,7 @@ struct AppServerProcessFixture {
               : > "$fixture_dir/hang-request-received"
               continue
             fi
-            if [ -f "$fixture_dir/delay-loaded-threads" ]; then
-              /bin/sleep 1
-            fi
+            while [ -f "$fixture_dir/hold-loaded-threads" ]; do /bin/sleep 0.01; done
             if [ -f "$fixture_dir/loaded-threads.json" ]; then
               loaded=$(/bin/cat "$fixture_dir/loaded-threads.json")
             else

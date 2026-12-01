@@ -9,6 +9,7 @@ workspaces, runtime homes and failure injection targets are private to this run.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import json
@@ -35,6 +36,7 @@ HOST_PIN = REPOSITORY / ".github/computer-mcp-host.sha"
 MANIFEST = REPOSITORY / "computer-mcp-plugin.toml"
 ADAPTER_PATH = Path("bin/codex-mcp-adapter")
 MAX_MESSAGE = 8_388_608
+STEP_OUTPUT_LOCK = threading.Lock()
 
 
 def require(condition, detail):
@@ -166,6 +168,7 @@ package.targets.append(.executableTarget(
   dependencies: [
     "ComputerMCPConfiguration", "ComputerMCPCore", "ComputerMCPGateway", "ComputerMCPMacOS",
     "ComputerMCPPermissions", "ComputerMCPPlatform", "ComputerMCPPlugins", "ComputerMCPTransport",
+    "computer-mcp-execution-bootstrap",
     .product(name: "MCP", package: "swift-sdk"),
   ],
   path: "Tests/CodexRegisteredHost"
@@ -181,14 +184,12 @@ package.targets.append(.executableTarget(
     options.adapter = executable(str(options.package / ADAPTER_PATH))
     build = ["/usr/bin/swift", "build", "--package-path", str(source),
              "--build-system", "native", "--disable-swift-testing", "--disable-automatic-resolution"]
-    products = ("CodexRegisteredHost", "computer-mcp-execution-bootstrap")
     lock = (source / "Package.resolved").read_bytes()
-    for product in products:
-        subprocess.run([*build, "--product", product], check=True)
+    subprocess.run([*build, "--product", "CodexRegisteredHost"], check=True)
     require((source / "Package.resolved").read_bytes() == lock, "Host dependency lock changed")
     binary_directory = Path(subprocess.check_output([*build, "--show-bin-path"], text=True).strip())
-    options.host = executable(str(binary_directory / products[0]))
-    bootstrap = executable(str(binary_directory / products[1]))
+    options.host = executable(str(binary_directory / "CodexRegisteredHost"))
+    bootstrap = executable(str(binary_directory / "computer-mcp-execution-bootstrap"))
     options.output_directory = stage / "runtime"
     return {"host_revision": host_revision, "plugin_revision": plugin_revision,
             "archive": archive, "execution_bootstrap_sha256": digest(bootstrap)}
@@ -496,7 +497,7 @@ class Host:
             downstream_catalog = self.project_catalog()
             # An unbound multi-project connection resolves direct names in the
             # requested project's registry even when the global catalog omits them.
-            self.catalog = downstream_catalog if indirect else downstream_catalog | self.client.list_tools()
+            self.catalog = downstream_catalog if indirect else downstream_catalog | gateway_catalog
             require(set(fixture.risks) <= self.catalog.keys(),
                     {"missing_tools": sorted(set(fixture.risks) - self.catalog.keys())})
         require(gateway_catalog["mcp.tools.call"]["inputSchema"]["properties"]["project_id"]["type"] == "string",
@@ -840,7 +841,8 @@ path = {q(str(self.root / name))}
 
     def record(self, name):
         self.steps.append(name)
-        print(json.dumps({"passed": name}), flush=True)
+        with STEP_OUTPUT_LOCK:
+            print(json.dumps({"passed": name}), flush=True)
 
     def catalog_and_diagnostics(self):
         host = Host(self)
@@ -1499,13 +1501,22 @@ path = {q(str(self.root / name))}
         if not reply_lost:
             removed = unwrap(response, indirect=True)
         host.select_project("primary")
+        writers = [peer["pid"], *child_pids[:2]]
+        source_observed_after_exit = False
+
+        def writers_exited():
+            return all(exited(pid) for pid in writers)
+
         if reply_lost:
             removal_id = None
 
             def observe_removal():
-                nonlocal removal_id
+                nonlocal removal_id, source_observed_after_exit
+                # Only a read started after writer exit can also serve as the final source readback.
+                stopped = writers_exited()
                 observation = host.raw("codex.worktree.managed.read", selector, gateway_envelope=True)
                 removal_id, completed = observe_worktree_removal(observation, worktree_id, project, removal_id)
+                source_observed_after_exit = stopped and completed is not None
                 return completed
 
             removed = wait_until(observe_removal, self.options.timeout_seconds, "Host removal observation")
@@ -1516,10 +1527,10 @@ path = {q(str(self.root / name))}
         require(operation["project_id"] == project and operation["result"]["oid"] == tip
                 and operation["result"]["worktree_id"] == worktree["resolved"]["worktree_id"], operation)
         require(not path.exists(), f"Host still has the removed checkout: {path}")
-        wait_until(lambda: all(exited(pid) for pid in [peer["pid"], *child_pids[:2]]), 15,
-                   "Removed worktree still has its vendor or supervisor")
-        source = host.call("codex.worktree.managed.read", selector)
-        require(source["state"] == "removed" and source["operation_id"] == removed["operation_id"], source)
+        wait_until(writers_exited, 15, "Removed worktree still has its vendor or supervisor")
+        if not source_observed_after_exit:
+            source = host.call("codex.worktree.managed.read", selector)
+            require(source["state"] == "removed" and source["operation_id"] == removed["operation_id"], source)
         recovery = self.root / "worktree-recovery"
         repositories = [entry.parent for entry in recovery.rglob("HEAD") if (entry.parent / "objects").is_dir()]
         require(any(subprocess.run(
@@ -1604,27 +1615,52 @@ path = {q(str(self.root / name))}
         self.record("caller-revocation-isolated-and-durable-provider-revocation-terminated-peer")
 
     def registered_container(self):
-        self.catalog_permissions()
-        self.scoped_worktree_permissions()
-        for name, check, settings in (
+        cases = (
+            ("scoped", "scoped_worktree_permissions", {}),
+            ("catalog", "catalog_permissions", {}),
             ("plugin-use", "plugin_use_permissions", {}),
             ("cold", "cold_catalog_and_reads", {}),
             ("single-project", "project_selection", {"project_count": 1}),
             ("no-project", "project_selection", {"project_count": 0}),
             ("callbacks-disabled", "callbacks_disabled", {"host_services": False}),
             ("wildcard", "wildcard_fallback", {"wildcard": True}),
-        ):
-            options = SimpleNamespace(**vars(self.options))
-            options.output_directory = self.root / "registered-scenarios" / name
-            scenario = Fixture(options, **settings)
-            scenario.steps = self.steps
+        )
+        # Each case owns a Host database, authorization state, Git repositories and processes.
+        failure = None
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            pending = [
+                (name, executor.submit(self.registered_scenario, name, check, settings))
+                for name, check, settings in cases
+            ]
             try:
-                scenario.setup()
-                getattr(scenario, check)()
-            finally:
-                self.last_tool_call = scenario.last_tool_call
-                require(not (errors := scenario.cleanup()), errors)
-        self.registered_restart_and_revocation()
+                self.registered_restart_and_revocation()
+            except Exception as error:
+                failure = error
+            for name, future in pending:
+                steps, last_tool_call, error, cleanup_errors = future.result()
+                self.steps.extend(steps)
+                if failure is None and (error or cleanup_errors):
+                    self.last_tool_call = last_tool_call
+                    detail = f"{name}: {error}" if error else name
+                    if cleanup_errors:
+                        detail += f" (cleanup: {cleanup_errors})"
+                    failure = RuntimeError(detail)
+        if failure is not None:
+            raise failure
+
+    def registered_scenario(self, name, check, settings):
+        options = SimpleNamespace(**vars(self.options))
+        options.output_directory = self.root / "registered-scenarios" / name
+        scenario = Fixture(options, **settings)
+        failure = None
+        try:
+            scenario.setup()
+            getattr(scenario, check)()
+        except Exception as error:
+            failure = error
+        finally:
+            cleanup_errors = scenario.cleanup()
+        return scenario.steps, scenario.last_tool_call, failure, cleanup_errors
 
     def registered_restart_and_revocation(self):
         marker = "caller project fixture\n"
