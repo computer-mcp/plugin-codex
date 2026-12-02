@@ -91,21 +91,28 @@ final class CodexAppServerRuntimeTests {
   func confirmedRetirementReleasesLoadedAndActiveThreadOwnership(timeout: Bool) async throws {
     let fixture = try AppServerProcessFixture()
     defer { fixture.remove() }
-    let runtime = fixture.makeRuntime(requestTimeoutSeconds: 1)
+    // Keep the short deadline on the deliberately stalled call, including after a reconnect.
+    let runtime = fixture.makeRuntime(appListTimeoutSeconds: 1)
     do {
       _ = try await runtime.call(method: "thread/start", params: .object([:]))
-      _ = try await runtime.call(
+      let turn = try await runtime.call(
         method: "turn/start",
         params: .object([
           "threadId": .string("thread_native"),
           "input": .array([.object(["type": .string("text"), "text": .string("fixture")])]),
         ]))
+      #expect(turn.objectValue?["turn"]?.objectValue?["status"] == .string("inProgress"))
       #expect(await runtime.hasLiveOwnership(of: "thread_native"))
       let pid = try await fixture.waitForLatestPID(count: 1)
       if timeout {
         try Data().write(to: fixture.hangRequestsFile)
-        await assertThrowsErrorAsync(
-          try await runtime.call(method: "thread/loaded/list", params: .object([:])))
+        do {
+          _ = try await runtime.call(method: "app/list", params: .object([:]))
+          Issue.record("The fixture withheld the app/list response.")
+        } catch {
+          try #require(error.localizedDescription.contains("1-second deadline"))
+        }
+        try #require(FileManager.default.fileExists(atPath: fixture.hangRequestReceivedFile.path))
       } else {
         #expect(Darwin.kill(pid, SIGTERM) == 0)
         try await waitUntilRuntimeCondition {
@@ -115,6 +122,11 @@ final class CodexAppServerRuntimeTests {
         }
       }
       let status = await runtime.status()
+      if timeout {
+        let failure = status.objectValue?["last_request_failure"]?.objectValue
+        #expect(failure?["kind"] == .string("request_timeout"))
+        #expect(failure?["message"]?.stringValue?.contains("'app/list'") == true)
+      }
       #expect(status.objectValue?["process"]?.objectValue?["cleanup_confirmed"] == .bool(true))
       #expect(await waitForProcessExit(pid))
       #expect(!(await runtime.hasLiveOwnership(of: "thread_native")))
@@ -124,6 +136,7 @@ final class CodexAppServerRuntimeTests {
         ).isEmpty)
       if timeout { try FileManager.default.removeItem(at: fixture.hangRequestsFile) }
       _ = try await runtime.call(method: "thread/loaded/list", params: .object([:]))
+      #expect(try await fixture.waitForLatestPID(count: 2) != pid)
       #expect(await runtime.hasLiveOwnership(of: "thread_fixture"))
       #expect(!(await runtime.hasLiveOwnership(of: "thread_native")))
       await runtime.shutdown()
@@ -1612,12 +1625,20 @@ struct AppServerProcessFixture {
             continue
             ;;
         esac
-        id=$(printf '%s\n' "$line" | /usr/bin/sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\\1/')
         if [ -f "$fixture_dir/notifications-next.jsonl" ]; then
           /bin/cat "$fixture_dir/notifications-next.jsonl"
           /bin/rm "$fixture_dir/notifications-next.jsonl"
           while [ -f "$fixture_dir/hold-notification-response" ]; do /bin/sleep 0.01; done
         fi
+        if [ -f "$fixture_dir/hang-requests" ]; then
+          case "$line" in
+            *'"app'*'/list"'*|*thread*loaded*list*)
+              : > "$fixture_dir/hang-request-received"
+              continue
+              ;;
+          esac
+        fi
+        id=$(printf '%s\n' "$line" | /usr/bin/sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\\1/')
         case "$line" in
           *remoteControl*enable*|*remoteControl*disable*)
             printf '{"id":%s,"result":{"status":"disabled","installationId":"fixture-installation","serverName":"fixture"}}\n' "$id"
@@ -1633,11 +1654,10 @@ struct AppServerProcessFixture {
           *mcpServer*oauth*login*)
             printf '{"id":%s,"result":{"authorizationUrl":"https://example.invalid/oauth"}}\\n' "$id"
             ;;
+          *'"app'*'/list"'*)
+            printf '{"id":%s,"result":{"data":[],"nextCursor":null}}\\n' "$id"
+            ;;
           *thread*loaded*list*)
-            if [ -f "$fixture_dir/hang-requests" ]; then
-              : > "$fixture_dir/hang-request-received"
-              continue
-            fi
             while [ -f "$fixture_dir/hold-loaded-threads" ]; do /bin/sleep 0.01; done
             if [ -f "$fixture_dir/loaded-threads.json" ]; then
               loaded=$(/bin/cat "$fixture_dir/loaded-threads.json")
@@ -1728,6 +1748,7 @@ struct AppServerProcessFixture {
 
   func makeRuntime(
     requestTimeoutSeconds: Int = CodexConfig().appServerRequestTimeoutSeconds,
+    appListTimeoutSeconds: Int = CodexConfig().appServerAppListTimeoutSeconds,
     approvalTimeoutSeconds: Int = 300,
     database: CodexDatabase? = nil,
     workspaceID: String? = "fixture-workspace",
@@ -1740,6 +1761,7 @@ struct AppServerProcessFixture {
         executable: executable.path,
         execEnabled: false,
         appServerRequestTimeoutSeconds: requestTimeoutSeconds,
+        appServerAppListTimeoutSeconds: appListTimeoutSeconds,
         appServerTerminationGraceMilliseconds: 200,
         appServerKillGraceMilliseconds: 1_000,
         appServerApprovalTimeoutSeconds: approvalTimeoutSeconds,
