@@ -576,7 +576,7 @@ final class CodexAppServerRuntimeTests {
     defer { fixture.remove() }
     try Data().write(to: fixture.holdLoadedThreadsFile)
     defer { try? FileManager.default.removeItem(at: fixture.holdLoadedThreadsFile) }
-    let runtime = fixture.makeRuntime(requestTimeoutSeconds: 10)
+    let runtime = fixture.makeRuntime()
 
     async let first = runtime.call(method: "thread/loaded/list", params: .object([:]))
     try await waitUntilRuntimeCondition {
@@ -676,7 +676,6 @@ final class CodexAppServerRuntimeTests {
     try fixture.configureFileApproval(grantRoot: fixture.directory.path)
     let database = try CodexDatabase(inMemory: ())
     let runtime = fixture.makeRuntime(
-      requestTimeoutSeconds: 3,
       approvalTimeoutSeconds: 1,
       database: database
     )
@@ -714,7 +713,6 @@ final class CodexAppServerRuntimeTests {
     try Data().write(to: fixture.closeInputAfterApprovalRequestFile)
     let database = try CodexDatabase(inMemory: ())
     let runtime = fixture.makeRuntime(
-      requestTimeoutSeconds: 10,
       approvalTimeoutSeconds: 1,
       database: database
     )
