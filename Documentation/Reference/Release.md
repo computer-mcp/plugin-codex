@@ -89,17 +89,28 @@ checks the relocated bytes before runtime acceptance.
 
 ## Candidate, Acceptance and Publication
 
-CI runs source checks and `scripts/package.py`, then verifies and relocates the
-archive with `scripts/check-package.py`. It uploads the ZIP and native build
-receipt as the commit-named candidate artifact. `release.yml` promotes those
-accepted CI bytes and receipts without rebuilding. Verification, publication
-and catalog notification are separate jobs.
+The CI package job runs `scripts/test.sh dist`. This is the same suite
+contributors run locally. It checks the source, builds and verifies the release
+ZIP and receipt, then exercises the relocated manifest's stdio contribution
+with a deterministic App Server and an inherited Host-service MCP fixture.
+These cases cover cold discovery, scoped storage, historical migration, lazy
+approval recovery, and startup and shutdown of an owned vendor process.
+The same suite uses the prebuilt Host at the committed pin to install the ZIP,
+enable its stdio contribution and check the public response defined in
+[`HostSmoke.json`](../../Tests/Fixtures/HostSmoke.json).
+
+The package job uploads the release ZIP and native receipt as the commit-named
+candidate artifact. The interop job downloads those same bytes. It runs on
+default-branch pushes, workflow dispatches and pull requests with changes
+outside the documentation files. A successful default-branch CI run requires
+both jobs. `release.yml` promotes those accepted bytes and receipts without
+rebuilding. Verification, publication and catalog notification are separate jobs.
 
 ### Runtime acceptance
 
-Use macOS, Swift, Python 3.12 or newer and Git. CI builds the release archive
-and runs registered Host acceptance before it uploads the candidate. To run
-the same check locally, use a clean Computer MCP checkout at the full commit
+Use macOS, Swift, Python 3.12 or newer and Git. CI's interop job exercises
+the release archive through registered Host acceptance. To run the same check
+locally, use a clean Computer MCP checkout at the full commit
 in [the Host pin](../../.github/computer-mcp-host.sha), a clean plugin checkout,
 and the ZIP and receipt from that plugin candidate:
 
@@ -112,6 +123,10 @@ python3 scripts/check-host.py \
   --receipt "$PWD/dist/receipt.json" \
   --output-directory "$PWD/.build/host-acceptance"
 ```
+
+Host CI can pass `--host-revision FULL_SHA` to test its exact candidate against
+this plugin. The driver still requires a clean Host checkout at that SHA and
+a clean plugin checkout at `--plugin-revision`.
 
 The driver checks both Git checkouts, exports Host source into the new output
 directory, and builds the registered fixture and execution bootstrap against

@@ -50,7 +50,7 @@ struct RegisteredHost {
 
   private static func run(root: URL, command: String, observer: StdioTransport?) async throws {
     let database = try GatewayDatabase(path: root.appendingPathComponent("host.sqlite").path)
-    _ = database.permissionStore(
+    let permissionStore = database.permissionStore(
       counter: FixtureEpochCounter(file: root.appendingPathComponent("fixture-epoch.json")))
     var services = MacOSPlatform.services
     services.permissionPolicyReader = FixturePolicySources()
@@ -62,14 +62,17 @@ struct RegisteredHost {
     try database.bootstrapPermissionProfiles(
       configuration.profiles.map(\.grant), declarations: configuration.profiles.map(\.grant))
     try database.registerManifestProjectsForStartup(configuration.manifestProjects)
+    if command == "register" {
+      // Registration owns no executions and exits after its authoring transactions commit.
+      let permissionService = GatewayPermissionService(
+        store: permissionStore, policyReader: platform.permissionPolicyReader)
+      try await registerPlugin(
+        root: root, database: database, store: store, permissionService: permissionService)
+      return
+    }
     let permissionRuntime = try database.permissionRuntime(platform: platform)
     try await permissionRuntime.ready()
     switch command {
-    case "register":
-      try await registerPlugin(
-        root: root, database: database, store: store, permissionRuntime: permissionRuntime,
-        configuration: configuration)
-      return
     case "deny-source", "restore-source":
       try await setSourceAccess(
         root: root, database: database, permissionRuntime: permissionRuntime,
@@ -211,7 +214,7 @@ struct RegisteredHost {
 
   private static func registerPlugin(
     root: URL, database: GatewayDatabase, store: PluginStore,
-    permissionRuntime: GatewayPermissionRuntime, configuration: GatewayConfiguration
+    permissionService: GatewayPermissionService
   ) async throws {
     let source = root.appendingPathComponent("plugin", isDirectory: true)
     let package = try PluginPackage.load(at: source)
@@ -233,7 +236,7 @@ struct RegisteredHost {
     _ = try await store.setSettings(settings, for: "codex", expectedRevision: registered.revision)
 
     let owner = try owner()
-    let view = try permissionRuntime.service.view(owner: owner)
+    let view = try permissionService.view(owner: owner)
     guard let epoch = view.epoch else { throw FixtureError.missingEpoch }
     let review = try GatewayProviderReview(
       package: package, configuration: database.configurationState())
@@ -243,7 +246,7 @@ struct RegisteredHost {
     for id in projectIDs {
       try permissions.set(.granted(.write), for: .project(id))
     }
-    let approval = try permissionRuntime.service.approveProvider(
+    let approval = try permissionService.approveProvider(
       review, permissions: permissions, fullAccess: false, owner: owner,
       expectedProviderRevision: nil, expectedRevision: view.revision, expectedEpoch: epoch)
     guard approval.enabled, approval.sourceDigest == review.sourceDigest else {

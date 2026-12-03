@@ -176,7 +176,7 @@ class FakeGitHub:
             raise AssertionError(("LIST", route))
         return copy.deepcopy(result)
 
-    def download(self, path):
+    def download(self, path, *, accept):
         route = self._record("DOWNLOAD", path)
         if route.startswith("/actions/artifacts/"):
             return self.artifact_bytes[int(route.split("/")[3])]
@@ -530,6 +530,25 @@ class ReleaseTests(unittest.TestCase):
         self.api.artifact_bytes[20] += b"tampered"
         self.assert_no_writes(self.verify, "Downloaded CI artifact digest mismatch")
 
+    def test_downloads_use_endpoint_media_types_and_preserve_bytes(self):
+        transport = release.GitHub("fake")
+        self.api.add_draft()
+        payload = b"\x00\xffrelease asset\r\n"
+        asset = self.api.add_asset(ARCHIVE, payload)
+        responses = [io.BytesIO(self.api.artifact_bytes[20]), io.BytesIO(payload)]
+        ci = {"run_id": 10, "run_attempt": 1,
+              "artifacts": [{"id": 20, "digest": self.api.artifacts[20]["digest"]}]}
+        with patch.object(transport.opener, "open", side_effect=responses) as open_request, \
+                patch.object(self.api, "download", transport.download):
+            self.assertEqual(release.get_ci_files(self.api, REPOSITORY, COMMIT, ci, [ARCHIVE]), self.native)
+            self.assertEqual(release.read_asset(self.api, API_ROOT, asset), payload)
+
+        requests = [call.args[0] for call in open_request.call_args_list]
+        self.assertEqual([(request.full_url, request.get_header("Accept")) for request in requests], [
+            (f"https://api.github.com{API_ROOT}/actions/artifacts/20/zip", "application/vnd.github+json"),
+            (f"https://api.github.com{API_ROOT}/releases/assets/{asset['id']}", "application/octet-stream"),
+        ])
+
     def test_native_receipt_inventory_and_manifest_are_checked_as_data(self):
         for change in ("inventory", "manifest", "receipt", "name"):
             with self.subTest(change=change):
@@ -679,7 +698,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             runner = case.root / ("publisher-" + str(attempt))
             bundle = runner / "plugin-release"
             bundle.mkdir(parents=True)
-            data = case.api.download(API_ROOT + "/actions/artifacts/" + artifact_id + "/zip")
+            data = case.api.download(API_ROOT + "/actions/artifacts/" + artifact_id + "/zip",
+                                     accept="application/vnd.github+json")
             for name, content in release.zip_entries(data).items():
                 path = bundle / name
                 path.parent.mkdir(parents=True, exist_ok=True)

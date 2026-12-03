@@ -8,14 +8,26 @@ import Testing
 struct CodexAppServerProcessTransportTests {
   @Test(.timeLimit(.minutes(1)))
   func supervisorExitDoesNotProveChildGroupCleanup() async throws {
+    let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+    let hold = workspace.appendingPathComponent("hold")
+    try Data().write(to: hold)
     let transport = try ManagedLineProcess(
       configuration: .init(
         executable: "/usr/bin/python3",
         arguments: [
           "-c",
-          "import os,time; print(os.getpid(),flush=True); os.close(1); os.close(2); time.sleep(3)",
+          """
+          import os, time
+          print(os.getpid(), flush=True)
+          os.close(1)
+          os.close(2)
+          while os.path.exists("hold"):
+              time.sleep(0.01)
+          """,
         ],
-        workingDirectory: FileManager.default.temporaryDirectory,
+        workingDirectory: workspace,
         terminationGraceMilliseconds: 10, killGraceMilliseconds: 100))
     var lines = transport.inboundLines.makeAsyncIterator()
     let ready = try #require(try await lines.next())
@@ -34,6 +46,7 @@ struct CodexAppServerProcessTransportTests {
     await transport.close()
     #expect(Darwin.kill(child, 0) == 0)
     #expect(await transport.snapshot().cleanupConfirmed == false)
+    try FileManager.default.removeItem(at: hold)
     let cleanupDeadline = ContinuousClock.now + .seconds(4)
     while await transport.snapshot().cleanupConfirmed != true, ContinuousClock.now < cleanupDeadline
     {

@@ -6,12 +6,15 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check-host.py"
+sys.path.insert(0, str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location("host_acceptance", SCRIPT)
 acceptance = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acceptance)
@@ -58,6 +61,7 @@ class HostAcceptanceTests(unittest.TestCase):
         arguments = self.container_arguments("a" * 40)
         options = acceptance.parse_arguments(arguments)
         self.assertEqual(options.host_source, self.root)
+        self.assertIsNone(options.host_revision)
         self.assertIsNone(options.host)
         self.assertIsNone(options.adapter)
         self.assertIsNone(options.codex)
@@ -69,6 +73,25 @@ class HostAcceptanceTests(unittest.TestCase):
         self.invalid(self.container_arguments("main"))
         self.invalid(self.container_arguments("a" * 39))
         self.invalid(self.container_arguments("0" * 40))
+
+    def test_explicit_host_revision_is_container_only_and_replaces_the_default_pin(self):
+        plugin = "a" * 40
+        host = "b" * 40
+        for invalid in ("master", "", "B" * 40, "0" * 40):
+            self.invalid(self.container_arguments(plugin) + ["--host-revision", invalid])
+        self.invalid(self.arguments + ["--mode", "fixture", "--host-revision", host])
+        source = self.arguments[:4] + self.arguments[6:]
+        self.invalid(source + ["--mode", "source", "--host-revision", host])
+        options = acceptance.parse_arguments(self.container_arguments(plugin) + ["--host-revision", host])
+        with patch.object(acceptance, "HOST_PIN", self.root / "absent-pin"), \
+                patch.object(acceptance, "checked_revision", side_effect=[host, plugin]) as checkout:
+            with self.assertRaises(json.JSONDecodeError):
+                acceptance.prepare_pinned_host(options)
+        self.assertEqual(checkout.call_args_list, [
+            call(self.root, host, "Host"),
+            call(acceptance.REPOSITORY, plugin, "Plugin"),
+        ])
+        self.assertFalse(options.output_directory.exists())
 
     def test_pin_rejects_missing_malformed_or_mismatched_source_before_build(self):
         with patch.object(acceptance, "HOST_PIN", self.root / "host.sha"), \
@@ -202,6 +225,57 @@ class HostAcceptanceTests(unittest.TestCase):
                     self.assertEqual(report["last_tool_call"], {"tool": tool, "project_id": project})
                 else:
                     self.assertNotIn("last_tool_call", report)
+
+    def test_registered_cases_overlap_in_private_roots_and_report_the_failing_call(self):
+        options = acceptance.parse_arguments(self.container_arguments("a" * 40))
+        fixture = acceptance.Fixture(options)
+        scoped_started = threading.Event()
+        restart_started = threading.Event()
+        calls = {
+            "catalog_permissions": "catalog",
+            "plugin_use_permissions": "plugin-use",
+            "callbacks_disabled": "callbacks-disabled",
+            "wildcard_fallback": "wildcard",
+        }
+
+        def finish(case):
+            self.assertEqual(case.root.parent, fixture.root / "registered-scenarios")
+            self.assertEqual(case.environment["HOME"], str(case.root))
+            self.assertEqual(case.projects["primary"], case.root / "primary")
+            case.steps.append(case.root.name)
+
+        def scoped(case):
+            scoped_started.set()
+            self.assertTrue(restart_started.wait(5))
+            case.last_tool_call = {"tool": "codex.worktree.managed.read", "project_id": "primary"}
+            raise RuntimeError("observation failed")
+
+        def restart():
+            restart_started.set()
+            self.assertTrue(scoped_started.wait(5))
+            fixture.steps.append("restart")
+
+        def select(case):
+            self.assertEqual(case.project_count, int(case.root.name == "single-project"))
+            finish(case)
+
+        with contextlib.ExitStack() as stack:
+            for check in calls:
+                stack.enter_context(patch.object(acceptance.Fixture, check, finish))
+            setup = stack.enter_context(patch.object(acceptance.Fixture, "setup", autospec=True))
+            cleanup = stack.enter_context(patch.object(acceptance.Fixture, "cleanup", autospec=True, return_value=[]))
+            stack.enter_context(patch.object(acceptance.Fixture, "scoped_worktree_permissions", scoped))
+            stack.enter_context(patch.object(acceptance.Fixture, "project_selection", select))
+            stack.enter_context(patch.object(fixture, "registered_restart_and_revocation", restart))
+            with self.assertRaisesRegex(RuntimeError, "^scoped: observation failed$"):
+                fixture.registered_container()
+        expected = {*calls.values(), "single-project", "no-project", "scoped"}
+        self.assertEqual({args[0].root.name for args, _ in setup.call_args_list}, expected)
+        self.assertEqual({args[0].root.name for args, _ in cleanup.call_args_list}, expected)
+        self.assertCountEqual(fixture.steps, (expected - {"scoped"}) | {"restart"})
+        self.assertEqual(fixture.last_tool_call, {
+            "tool": "codex.worktree.managed.read", "project_id": "primary",
+        })
 
     def test_directory_errors_with_expected_cwd_stop_before_apps(self):
         fixture = acceptance.Fixture(acceptance.parse_arguments(self.arguments + ["--mode", "fixture"]))

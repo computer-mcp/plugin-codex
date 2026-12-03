@@ -113,22 +113,29 @@ final class CodexValidationCleanupTests {
   func testValidationCleanupStopsOnlyTheExactOwnedRuntime() async throws {
     let fixture = try ValidationRuntimeFixture()
     defer { fixture.remove() }
-    let owner = validationOwner(connectionID: "validation-owned-runtime")
-    let runtime = fixture.makeRuntime(owner: owner)
-    _ = try await runtime.call(method: "thread/loaded/list", params: .object([:]))
-    let status = await runtime.status()
-    let ownedProcessID = try #require(
-      status.objectValue?["process"]?.objectValue?["process_id"]?.intValue.flatMap(Int32.init)
-    )
+    let sentinelInput = Pipe()
     let unrelated = Process()
-    unrelated.executableURL = URL(fileURLWithPath: "/bin/sleep")
-    unrelated.arguments = ["10"]
+    unrelated.executableURL = URL(fileURLWithPath: "/bin/cat")
+    unrelated.standardInput = sentinelInput
     try unrelated.run()
     let unrelatedProcessID = unrelated.processIdentifier
     defer {
-      if unrelated.isRunning {
-        unrelated.terminate()
-      }
+      try? sentinelInput.fileHandleForWriting.close()
+      unrelated.waitUntilExit()
+    }
+
+    let owner = validationOwner(connectionID: "validation-owned-runtime")
+    let runtime = fixture.makeRuntime(owner: owner)
+    let ownedProcessID: Int32
+    do {
+      _ = try await runtime.call(method: "thread/loaded/list", params: .object([:]))
+      let status = await runtime.status()
+      ownedProcessID = try #require(
+        status.objectValue?["process"]?.objectValue?["process_id"]?.intValue.flatMap(Int32.init)
+      )
+    } catch {
+      await runtime.shutdown()
+      throw error
     }
     let target = CodexValidationCleanupTarget(
       owner: owner,
@@ -167,7 +174,7 @@ final class CodexValidationCleanupTests {
     #expect(outcome.value == "primary-passed")
     #expect(outcome.cleanup.warnings.isEmpty)
     #expect(!validationProcessExists(ownedProcessID))
-    #expect(validationProcessExists(unrelatedProcessID))
+    #expect(unrelated.isRunning && validationProcessExists(unrelatedProcessID))
   }
 }
 
@@ -229,7 +236,6 @@ private struct ValidationRuntimeFixture {
         enabled: true,
         executable: executable.path,
         execEnabled: false,
-        appServerRequestTimeoutSeconds: 2,
         appServerTerminationGraceMilliseconds: 200,
         appServerKillGraceMilliseconds: 1_000,
         approvalPolicy: .never

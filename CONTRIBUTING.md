@@ -6,25 +6,25 @@ external dependencies and credentials.
 
 ## Validation
 
-CI runs these checks on macOS; run them before opening a pull request. They need
-Node.js, `jq` and `ripgrep`:
+Run the same macOS plugin suite as CI before opening a pull request. It needs
+Swift, Python 3.12 or newer, Node.js, `jq`, `ripgrep`, and the provisioned
+Host fixture for the commit in [the Host pin](.github/computer-mcp-host.sha).
 
 ```sh
-python3 scripts/version.py check
-swift package resolve && git diff --exit-code -- Package.resolved
-scripts/verify-swift-codex-release-gate.sh
-node --test Tests/schema-import.test.mjs
-node scripts/import-schema.mjs --check
-swift format lint --strict --recursive Package.swift Sources Tests
-swift build --build-tests --disable-automatic-resolution
-swift test --skip-build --disable-automatic-resolution --no-parallel
-python3 -m unittest discover -s Tests -p 'test_*.py'
-python3 scripts/package.py --output OUTPUT_DIRECTORY --configuration release
+COMPUTER_MCP_TEST_HOST=/absolute/path/to/fixture scripts/test.sh .build/plugin-validation
 ```
 
-Exercise help, valid input and invalid input
-from outside the checkout. Keep command output contracts and generated resources
-covered by tests.
+Use a new output directory for each run. The suite builds a release ZIP,
+verifies its receipt, and exercises the relocated adapter over MCP with private
+Host-service and vendor fixtures. The prebuilt Host then installs the same ZIP
+and checks a public catalog call. The tests use no vendor account.
+
+Use `scripts/test.sh --plugin-only .build/plugin-validation` for macOS native
+checks while developing without the Host fixture. On Linux or with the
+minimum Python 3.11 interpreter, `scripts/test-portable.sh` runs the source
+and script checks. The portable checks need Bash, zsh, Git, Node.js,
+`jq` and `ripgrep`. Use [the exact-pair gate](Documentation/Reference/Release.md#runtime-acceptance)
+when changing the Host-facing contract or implementation.
 
 ## Documentation
 

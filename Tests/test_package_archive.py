@@ -38,6 +38,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}))
         return archive, receipt, manifest
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS exclusive publication")
     def test_exact_archive_relocates_with_manifest_bytes_and_executable_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -88,6 +89,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
                     checker.verify(archive, receipt, manifest, root / "relocated")
                 self.assertFalse((root / "relocated").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "Requires macOS exclusive publication")
     def test_relocation_preserves_destination_created_during_verification(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

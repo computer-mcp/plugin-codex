@@ -1028,8 +1028,7 @@ struct CodexAppWorkOwnershipTests {
   ) async throws {
     let fixture = try AppServerProcessFixture()
     defer { fixture.remove() }
-    let runtime = fixture.makeRuntime(
-      requestTimeoutSeconds: 10, workspaceID: fixture.directory.lastPathComponent)
+    let runtime = fixture.makeRuntime(workspaceID: fixture.directory.lastPathComponent)
     do {
       try await body(fixture, runtime)
       await runtime.shutdown()

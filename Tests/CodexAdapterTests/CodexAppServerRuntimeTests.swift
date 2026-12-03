@@ -91,21 +91,28 @@ final class CodexAppServerRuntimeTests {
   func confirmedRetirementReleasesLoadedAndActiveThreadOwnership(timeout: Bool) async throws {
     let fixture = try AppServerProcessFixture()
     defer { fixture.remove() }
-    let runtime = fixture.makeRuntime(requestTimeoutSeconds: 1)
+    // Keep the short deadline on the deliberately stalled call, including after a reconnect.
+    let runtime = fixture.makeRuntime(appListTimeoutSeconds: 1)
     do {
       _ = try await runtime.call(method: "thread/start", params: .object([:]))
-      _ = try await runtime.call(
+      let turn = try await runtime.call(
         method: "turn/start",
         params: .object([
           "threadId": .string("thread_native"),
           "input": .array([.object(["type": .string("text"), "text": .string("fixture")])]),
         ]))
+      #expect(turn.objectValue?["turn"]?.objectValue?["status"] == .string("inProgress"))
       #expect(await runtime.hasLiveOwnership(of: "thread_native"))
       let pid = try await fixture.waitForLatestPID(count: 1)
       if timeout {
         try Data().write(to: fixture.hangRequestsFile)
-        await assertThrowsErrorAsync(
-          try await runtime.call(method: "thread/loaded/list", params: .object([:])))
+        do {
+          _ = try await runtime.call(method: "app/list", params: .object([:]))
+          Issue.record("The fixture withheld the app/list response.")
+        } catch {
+          try #require(error.localizedDescription.contains("1-second deadline"))
+        }
+        try #require(FileManager.default.fileExists(atPath: fixture.hangRequestReceivedFile.path))
       } else {
         #expect(Darwin.kill(pid, SIGTERM) == 0)
         try await waitUntilRuntimeCondition {
@@ -115,6 +122,11 @@ final class CodexAppServerRuntimeTests {
         }
       }
       let status = await runtime.status()
+      if timeout {
+        let failure = status.objectValue?["last_request_failure"]?.objectValue
+        #expect(failure?["kind"] == .string("request_timeout"))
+        #expect(failure?["message"]?.stringValue?.contains("'app/list'") == true)
+      }
       #expect(status.objectValue?["process"]?.objectValue?["cleanup_confirmed"] == .bool(true))
       #expect(await waitForProcessExit(pid))
       #expect(!(await runtime.hasLiveOwnership(of: "thread_native")))
@@ -124,6 +136,7 @@ final class CodexAppServerRuntimeTests {
         ).isEmpty)
       if timeout { try FileManager.default.removeItem(at: fixture.hangRequestsFile) }
       _ = try await runtime.call(method: "thread/loaded/list", params: .object([:]))
+      #expect(try await fixture.waitForLatestPID(count: 2) != pid)
       #expect(await runtime.hasLiveOwnership(of: "thread_fixture"))
       #expect(!(await runtime.hasLiveOwnership(of: "thread_native")))
       await runtime.shutdown()
@@ -561,10 +574,9 @@ final class CodexAppServerRuntimeTests {
   func testConcurrentRequestsRemainRunningUntilEveryRequestCompletes() async throws {
     let fixture = try AppServerProcessFixture()
     defer { fixture.remove() }
-    try Data().write(to: fixture.delayLoadedThreadsFile)
-    // Keep the retry boundary above the fixture's two serialized one-second replies;
-    // this test observes request accounting rather than timeout retirement.
-    let runtime = fixture.makeRuntime(requestTimeoutSeconds: 10)
+    try Data().write(to: fixture.holdLoadedThreadsFile)
+    defer { try? FileManager.default.removeItem(at: fixture.holdLoadedThreadsFile) }
+    let runtime = fixture.makeRuntime()
 
     async let first = runtime.call(method: "thread/loaded/list", params: .object([:]))
     try await waitUntilRuntimeCondition {
@@ -578,6 +590,7 @@ final class CodexAppServerRuntimeTests {
     let concurrentStatus = await runtime.status().objectValue
     #expect(concurrentStatus?["current_request_state"] == .string("running"))
     #expect(concurrentStatus?["current_request_count"] == .number(2))
+    try FileManager.default.removeItem(at: fixture.holdLoadedThreadsFile)
     _ = try await (first, second)
     let completedStatus = await runtime.status().objectValue
     #expect(completedStatus?["current_request_state"] == .string("idle"))
@@ -663,7 +676,6 @@ final class CodexAppServerRuntimeTests {
     try fixture.configureFileApproval(grantRoot: fixture.directory.path)
     let database = try CodexDatabase(inMemory: ())
     let runtime = fixture.makeRuntime(
-      requestTimeoutSeconds: 3,
       approvalTimeoutSeconds: 1,
       database: database
     )
@@ -701,7 +713,6 @@ final class CodexAppServerRuntimeTests {
     try Data().write(to: fixture.closeInputAfterApprovalRequestFile)
     let database = try CodexDatabase(inMemory: ())
     let runtime = fixture.makeRuntime(
-      requestTimeoutSeconds: 10,
       approvalTimeoutSeconds: 1,
       database: database
     )
@@ -722,9 +733,8 @@ final class CodexAppServerRuntimeTests {
       try await runtime.approvals(state: CodexApprovalState.pending.rawValue, limit: 10)
         .objectValue?["approvals"] == .array([])
     )
-    _ = await requestTask.value
-
     await runtime.shutdown()
+    _ = await requestTask.value
   }
 
   @Test
@@ -1523,7 +1533,7 @@ struct AppServerProcessFixture {
   let hangRequestReceivedFile: URL
   let hangTurnStartFile: URL
   let hangInitializeFile: URL
-  let delayLoadedThreadsFile: URL
+  let holdLoadedThreadsFile: URL
   let approvalRequestFile: URL
   let approvalResponseLog: URL
   let closeInputAfterApprovalRequestFile: URL
@@ -1542,7 +1552,7 @@ struct AppServerProcessFixture {
     hangRequestReceivedFile = directory.appendingPathComponent("hang-request-received")
     hangTurnStartFile = directory.appendingPathComponent("hang-turn-start")
     hangInitializeFile = directory.appendingPathComponent("hang-initialize")
-    delayLoadedThreadsFile = directory.appendingPathComponent("delay-loaded-threads")
+    holdLoadedThreadsFile = directory.appendingPathComponent("hold-loaded-threads")
     approvalRequestFile = directory.appendingPathComponent("approval-request.json")
     approvalResponseLog = directory.appendingPathComponent("approval-response.log")
     closeInputAfterApprovalRequestFile = directory.appendingPathComponent(
@@ -1613,12 +1623,20 @@ struct AppServerProcessFixture {
             continue
             ;;
         esac
-        id=$(printf '%s\n' "$line" | /usr/bin/sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\\1/')
         if [ -f "$fixture_dir/notifications-next.jsonl" ]; then
           /bin/cat "$fixture_dir/notifications-next.jsonl"
           /bin/rm "$fixture_dir/notifications-next.jsonl"
           while [ -f "$fixture_dir/hold-notification-response" ]; do /bin/sleep 0.01; done
         fi
+        if [ -f "$fixture_dir/hang-requests" ]; then
+          case "$line" in
+            *'"app'*'/list"'*|*thread*loaded*list*)
+              : > "$fixture_dir/hang-request-received"
+              continue
+              ;;
+          esac
+        fi
+        id=$(printf '%s\n' "$line" | /usr/bin/sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\\1/')
         case "$line" in
           *remoteControl*enable*|*remoteControl*disable*)
             printf '{"id":%s,"result":{"status":"disabled","installationId":"fixture-installation","serverName":"fixture"}}\n' "$id"
@@ -1634,14 +1652,11 @@ struct AppServerProcessFixture {
           *mcpServer*oauth*login*)
             printf '{"id":%s,"result":{"authorizationUrl":"https://example.invalid/oauth"}}\\n' "$id"
             ;;
+          *'"app'*'/list"'*)
+            printf '{"id":%s,"result":{"data":[],"nextCursor":null}}\\n' "$id"
+            ;;
           *thread*loaded*list*)
-            if [ -f "$fixture_dir/hang-requests" ]; then
-              : > "$fixture_dir/hang-request-received"
-              continue
-            fi
-            if [ -f "$fixture_dir/delay-loaded-threads" ]; then
-              /bin/sleep 1
-            fi
+            while [ -f "$fixture_dir/hold-loaded-threads" ]; do /bin/sleep 0.01; done
             if [ -f "$fixture_dir/loaded-threads.json" ]; then
               loaded=$(/bin/cat "$fixture_dir/loaded-threads.json")
             else
@@ -1731,6 +1746,7 @@ struct AppServerProcessFixture {
 
   func makeRuntime(
     requestTimeoutSeconds: Int = CodexConfig().appServerRequestTimeoutSeconds,
+    appListTimeoutSeconds: Int = CodexConfig().appServerAppListTimeoutSeconds,
     approvalTimeoutSeconds: Int = 300,
     database: CodexDatabase? = nil,
     workspaceID: String? = "fixture-workspace",
@@ -1743,6 +1759,7 @@ struct AppServerProcessFixture {
         executable: executable.path,
         execEnabled: false,
         appServerRequestTimeoutSeconds: requestTimeoutSeconds,
+        appServerAppListTimeoutSeconds: appListTimeoutSeconds,
         appServerTerminationGraceMilliseconds: 200,
         appServerKillGraceMilliseconds: 1_000,
         appServerApprovalTimeoutSeconds: approvalTimeoutSeconds,

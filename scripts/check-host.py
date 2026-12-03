@@ -9,7 +9,7 @@ workspaces, runtime homes and failure injection targets are private to this run.
 """
 
 import argparse
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -18,7 +18,6 @@ import queue
 import re
 import shutil
 import signal
-import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -28,18 +27,15 @@ import tomllib
 from types import SimpleNamespace
 import uuid
 
+from mcp_client import MCPClient, require
+
 REPOSITORY = Path(__file__).resolve().parents[1]
 MODEL_SOURCE = REPOSITORY / "Tests/Fixtures/NativeCodex/ModelServer.py"
 REGISTERED_HOST_SOURCE = REPOSITORY / "Tests/Fixtures/RegisteredHost/RegisteredHost.swift"
 HOST_PIN = REPOSITORY / ".github/computer-mcp-host.sha"
 MANIFEST = REPOSITORY / "computer-mcp-plugin.toml"
 ADAPTER_PATH = Path("bin/codex-mcp-adapter")
-MAX_MESSAGE = 8_388_608
-
-
-def require(condition, detail):
-    if not condition:
-        raise AssertionError(detail)
+STEP_OUTPUT_LOCK = threading.Lock()
 
 
 def executable(value):
@@ -81,7 +77,8 @@ def timeout_seconds(value):
 
 def parse_arguments(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host-source", type=checkout_directory, help="Container mode: clean checkout at the committed Host pin")
+    parser.add_argument("--host-source", type=checkout_directory, help="Container mode: clean Host checkout")
+    parser.add_argument("--host-revision", help="Container mode: full Host checkout SHA (defaults to the committed Host pin)")
     parser.add_argument("--plugin-revision", help="Container mode: full plugin checkout SHA")
     parser.add_argument("--archive", type=absolute_file, help="Container mode: plugin release ZIP")
     parser.add_argument("--receipt", type=absolute_file, help="Container mode: release ZIP receipt")
@@ -97,12 +94,15 @@ def parse_arguments(arguments=None):
     root = options.output_directory
     if not root.is_absolute() or root.exists() or root.is_symlink():
         parser.error("--output-directory must be a new absolute path")
-    source_inputs = (options.host_source, options.plugin_revision, options.archive, options.receipt)
+    required_source = (options.host_source, options.plugin_revision, options.archive, options.receipt)
+    source_inputs = (*required_source, options.host_revision is not None)
     if options.mode == "container":
-        if not all(source_inputs) or any((options.host, options.adapter, options.codex)):
+        if not all(required_source) or any((options.host, options.adapter, options.codex)):
             parser.error("Container mode requires --host-source, --plugin-revision, --archive and --receipt")
         try:
             full_revision(options.plugin_revision)
+            if options.host_revision is not None:
+                full_revision(options.host_revision)
         except ValueError as error:
             parser.error(str(error))
     elif options.mode == "source":
@@ -139,7 +139,7 @@ def checked_revision(directory, expected, label):
 
 
 def prepare_pinned_host(options):
-    pin = full_revision(HOST_PIN.read_text(encoding="ascii").strip())
+    pin = options.host_revision or full_revision(HOST_PIN.read_text(encoding="ascii").strip())
     require(options.host_source != REPOSITORY, "Host and plugin require separate checkouts")
     host_revision = checked_revision(options.host_source, pin, "Host")
     plugin_revision = checked_revision(REPOSITORY, options.plugin_revision, "Plugin")
@@ -166,6 +166,7 @@ package.targets.append(.executableTarget(
   dependencies: [
     "ComputerMCPConfiguration", "ComputerMCPCore", "ComputerMCPGateway", "ComputerMCPMacOS",
     "ComputerMCPPermissions", "ComputerMCPPlatform", "ComputerMCPPlugins", "ComputerMCPTransport",
+    "computer-mcp-execution-bootstrap",
     .product(name: "MCP", package: "swift-sdk"),
   ],
   path: "Tests/CodexRegisteredHost"
@@ -181,14 +182,12 @@ package.targets.append(.executableTarget(
     options.adapter = executable(str(options.package / ADAPTER_PATH))
     build = ["/usr/bin/swift", "build", "--package-path", str(source),
              "--build-system", "native", "--disable-swift-testing", "--disable-automatic-resolution"]
-    products = ("CodexRegisteredHost", "computer-mcp-execution-bootstrap")
     lock = (source / "Package.resolved").read_bytes()
-    for product in products:
-        subprocess.run([*build, "--product", product], check=True)
+    subprocess.run([*build, "--product", "CodexRegisteredHost"], check=True)
     require((source / "Package.resolved").read_bytes() == lock, "Host dependency lock changed")
     binary_directory = Path(subprocess.check_output([*build, "--show-bin-path"], text=True).strip())
-    options.host = executable(str(binary_directory / products[0]))
-    bootstrap = executable(str(binary_directory / products[1]))
+    options.host = executable(str(binary_directory / "CodexRegisteredHost"))
+    bootstrap = executable(str(binary_directory / "computer-mcp-execution-bootstrap"))
     options.output_directory = stage / "runtime"
     return {"host_revision": host_revision, "plugin_revision": plugin_revision,
             "archive": archive, "execution_bootstrap_sha256": digest(bootstrap)}
@@ -214,20 +213,6 @@ def require_admission_refusal(result):
     require(result.get("isError") is True and error.get("code") in {
         "permission.required", "permission.denied", "policy.project_denied",
     } and error.get("call_dispatched", False) is False, result)
-
-
-def domain_rows(*paths, exclude=()):
-    rows = {}
-    for path in paths:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
-            tables = database.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
-            ).fetchall()
-            rows[path] = {
-                table: database.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
-                for (table,) in tables if table not in exclude and table != "grdb_migrations"
-            }
-    return rows
 
 
 def interrupted_mcp_call(error):
@@ -326,74 +311,6 @@ def process_parent(pid):
     result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "ppid="], capture_output=True,
                             text=True, timeout=3, check=False)
     return int(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip().isdigit() else None
-
-
-class MCPClient:
-    def __init__(self, process, evidence, timeout):
-        self.process, self.evidence, self.timeout = process, evidence, timeout
-        self.sequence = 0
-        self.queue = queue.Queue(maxsize=1024)
-        self.failure = None
-        self.reader = threading.Thread(target=self.read, daemon=True)
-        self.reader.start()
-
-    def read(self):
-        try:
-            while True:
-                line = self.process.stdout.readline(MAX_MESSAGE + 1)
-                if not line:
-                    raise EOFError("Host MCP stdout closed")
-                require(len(line.encode()) <= MAX_MESSAGE, "MCP message exceeded acceptance bound")
-                self.queue.put_nowait(json.loads(line))
-        except Exception as error:
-            self.failure = error
-
-    def send(self, method, params, notification=False, timeout=None):
-        self.sequence += 1
-        message = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not notification:
-            message["id"] = self.sequence
-        self.process.stdin.write(json.dumps(message) + "\n")
-        self.process.stdin.flush()
-        if notification:
-            return
-        deadline = time.monotonic() + (timeout or self.timeout)
-        while time.monotonic() < deadline:
-            try:
-                response = self.queue.get(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
-            except queue.Empty:
-                if self.failure:
-                    raise self.failure
-                continue
-            if response.get("id") != message["id"]:
-                require("method" in response and "id" not in response, "Unexpected MCP response/request")
-                continue
-            self.evidence.write(json.dumps({"request": message, "response": response}) + "\n")
-            self.evidence.flush()
-            require(self.evidence.tell() <= 32 * 1024 * 1024, "Protocol evidence exceeded acceptance bound")
-            require("error" not in response, response)
-            return response["result"]
-        raise TimeoutError(method + "; result unknown, no write retry")
-
-    def initialize(self):
-        self.send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
-                                "clientInfo": {"name": "codex-host-acceptance", "version": "1"}})
-        self.send("notifications/initialized", {}, notification=True)
-        return self.list_tools()
-
-    def list_tools(self):
-        catalog, cursor, seen = {}, None, set()
-        for _ in range(100):
-            page = self.send("tools/list", {"cursor": cursor} if cursor else {})
-            for tool in page["tools"]:
-                require(tool["name"] not in catalog, "Duplicate catalog tool")
-                catalog[tool["name"]] = tool
-            cursor = page.get("nextCursor")
-            if not cursor:
-                return catalog
-            require(cursor not in seen, "Cyclic tool catalog")
-            seen.add(cursor)
-        raise RuntimeError("Unbounded tool catalog")
 
 
 APP_READ = ["status", "methods.list", "models.list", "skills.list", "apps.list", "events.read",
@@ -496,7 +413,7 @@ class Host:
             downstream_catalog = self.project_catalog()
             # An unbound multi-project connection resolves direct names in the
             # requested project's registry even when the global catalog omits them.
-            self.catalog = downstream_catalog if indirect else downstream_catalog | self.client.list_tools()
+            self.catalog = downstream_catalog if indirect else downstream_catalog | gateway_catalog
             require(set(fixture.risks) <= self.catalog.keys(),
                     {"missing_tools": sorted(set(fixture.risks) - self.catalog.keys())})
         require(gateway_catalog["mcp.tools.call"]["inputSchema"]["properties"]["project_id"]["type"] == "string",
@@ -840,7 +757,8 @@ path = {q(str(self.root / name))}
 
     def record(self, name):
         self.steps.append(name)
-        print(json.dumps({"passed": name}), flush=True)
+        with STEP_OUTPUT_LOCK:
+            print(json.dumps({"passed": name}), flush=True)
 
     def catalog_and_diagnostics(self):
         host = Host(self)
@@ -858,116 +776,6 @@ path = {q(str(self.root / name))}
         require(not self.launches.exists(), "Domain lease operations started the vendor")
         host.close()
         self.record("catalog-diagnostics-domain-leases-lazy-start")
-
-    def cold_catalog_and_reads(self):
-        primary, alternate = "registered-codex-fixture", "registered-codex-alternate"
-        lease = None
-        for distinct in (False, True):
-            host = Host(self, alternate_principal=distinct)
-            diagnostic = host.call("codex.diagnostics.snapshot")
-            require(diagnostic["scope"]["principal_id"] == (alternate if distinct else primary),
-                    diagnostic["scope"])
-            current = host.call("codex.worktree.leases.acquire", {"agent_id": "cold-fixture-owner"})
-            if not distinct:
-                lease = current
-            host.close()
-
-        state = Path(self.container["state"]) / "codex-adapter"
-        def scope(*fields):
-            return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
-
-        own = state / "subjects" / scope(primary, "acceptance", "primary") / "codex.sqlite"
-        foreign = state / "subjects" / scope(alternate, "acceptance", "primary") / "codex.sqlite"
-        legacy = state / "codex.sqlite"
-        shutil.copy2(foreign, legacy)
-        index = state / "thread-owners.sqlite"
-        paths = [own, foreign, legacy, index, *sorted((state / "worktree-leases").glob("*.sqlite"))]
-        require(len(paths) == 6, paths)
-        created_at = "2026-01-01 00:00:00.000"
-        expires_at = "2099-01-01 00:00:00.000"
-        for path, principal, records in (
-            (own, primary, {"orphan": "absent-runtime", "live": "fixture-live-runtime"}),
-            (foreign, alternate, {"foreign-canary": "foreign-runtime"}),
-            (legacy, None, {"unbound-canary": "unbound-runtime"}),
-        ):
-            owner = {"workspace_id": "primary", "profile_id": "acceptance", "principal_id": principal}
-            with closing(sqlite3.connect(path)) as database, database:
-                for approval_id, runtime_id in records.items():
-                    database.execute("""
-                        INSERT INTO codexApprovals (
-                          id, upstreamRequestID, kind, risk, state, workspaceID, workspacePath,
-                          runtimeID, correlationID, detailsJSON, proposedActionJSON, createdAt,
-                          expiresAt, ownerJSON
-                        ) VALUES (?, 'n:42', 'file_change', 'workspace-write', 'pending', 'primary',
-                                  ?, ?, 'fixture-approval', '{}', '{}', ?, ?, ?)
-                        """, (approval_id, str(self.projects["primary"]), runtime_id, created_at,
-                              expires_at, json.dumps(owner)))
-                if path == own:
-                    live = {"id": records["live"], "owner": owner, "workspacePath": str(self.projects["primary"]),
-                            "state": "running", "createdAt": 0, "updatedAt": 0,
-                            "process": {"state": "running", "process_id": os.getpid(),
-                                        "parent_process_id": os.getppid(), "termination_escalated": False}}
-                    database.execute("INSERT INTO codexRuntimeLeases VALUES (?, 'primary', 'running', ?, ?)",
-                                     (live["id"], created_at, json.dumps(live)))
-                    database.execute(
-                        "INSERT INTO codexThreadOwnership (threadID, workspaceID, workspacePath, runtimeID, "
-                        "state, createdAt, updatedAt, ownerJSON) VALUES (?, 'primary', ?, ?, 'loaded', ?, ?, ?)",
-                        ("fixture-owned-thread", str(self.projects["primary"]), live["id"],
-                         created_at, created_at, json.dumps(owner)))
-                    history = {"id": "history-fixture", "state": "active", "principal_id": primary,
-                               "profile_id": "acceptance"}
-                    database.execute("INSERT INTO codexManagedWorktrees VALUES (?, 'primary', ?, 'active', ?, ?)",
-                                     (history["id"], "history-project", created_at, json.dumps(history)))
-                    database.execute("DELETE FROM grdb_migrations WHERE identifier = 'codex-projects-v1-history'")
-        with closing(sqlite3.connect(index)) as database, database:
-            database.execute("INSERT INTO threadOwners VALUES (?, ?, ?)",
-                             (scope(str(self.home)), "fixture-owned-thread", scope(primary, "acceptance", "primary")))
-
-        before = domain_rows(*paths, exclude=("codexManagedWorktrees",))
-        history_rows = domain_rows(own, foreign, legacy)
-        prior_history = history_rows[own]["codexManagedWorktrees"]
-        for indirect in (False, True):
-            host = Host(self, indirect=indirect)
-            for prefix in ("codex.protocol", "codex.app"):
-                host.call(prefix + ".methods.list")
-                host.call(prefix + ".methods.describe", {"method": "thread/loaded/list"})
-            snapshot = host.call("codex.diagnostics.snapshot")
-            require(snapshot["host_diagnostics_available"] and snapshot["state_storage"]["unbound_history_available"],
-                    snapshot)
-            require({row["id"] for row in snapshot["pending_approvals"]} == {"orphan", "live"}, snapshot)
-            require(snapshot["unmanaged_history"] == [history | {"state": "unmanaged", "previous_state": "active"}],
-                    snapshot["unmanaged_history"])
-            host.call("codex.worktree.managed.list")
-            require(host.call("codex.worktree.leases.read", {"lease_id": lease["id"]}) == lease, lease)
-            host.call("codex.worktree.leases.cleanup.preview")
-            host.close()
-            require(domain_rows(*paths, exclude=("codexManagedWorktrees",)) == before,
-                    "Cold catalog, read or disconnect changed domain rows")
-            migrated = domain_rows(*paths)[own]["codexManagedWorktrees"]
-            require(migrated[0][:5] == (*prior_history[0][:3], "unmanaged", prior_history[0][4]), migrated)
-            require(json.loads(migrated[0][5]) == snapshot["unmanaged_history"][0], migrated)
-            prior_history = migrated
-            require(domain_rows(foreign, legacy) == {path: history_rows[path] for path in (foreign, legacy)},
-                    "Cold history migration changed an unrelated partition")
-            require(not (self.home / "vendor.json").exists(), "Cold observation started the peer")
-
-        host = Host(self)
-        result = host.call("approvals.list")
-        require({row["id"]: row["state"] for row in result["approvals"]} ==
-                {"orphan": "interrupted", "live": "pending"}, result)
-        # The response endpoint may carry a stronger Host floor. The runtime test
-        # exercises its broker after reconciliation with the same interrupted state.
-        host.close()
-        after = domain_rows(*paths, exclude=("codexManagedWorktrees",))
-        require({path: after[path] for path in paths if path != own} ==
-                {path: before[path] for path in paths if path != own}, "Recovery changed a separate partition")
-        require({table: rows for table, rows in after[own].items() if table != "codexApprovals"} ==
-                {table: rows for table, rows in before[own].items() if table != "codexApprovals"},
-                "Recovery changed unrelated records")
-        require(after[own]["codexApprovals"][1] == before[own]["codexApprovals"][1],
-                "Recovery changed the live approval")
-        require(not (self.home / "vendor.json").exists(), "Approval recovery started the peer")
-        self.record("cold-discovery-scoped-history-migration-and-lazy-approval-recovery")
 
     def catalog_permissions(self):
         catalog = "codex.protocol.methods.list"
@@ -1499,13 +1307,22 @@ path = {q(str(self.root / name))}
         if not reply_lost:
             removed = unwrap(response, indirect=True)
         host.select_project("primary")
+        writers = [peer["pid"], *child_pids[:2]]
+        source_observed_after_exit = False
+
+        def writers_exited():
+            return all(exited(pid) for pid in writers)
+
         if reply_lost:
             removal_id = None
 
             def observe_removal():
-                nonlocal removal_id
+                nonlocal removal_id, source_observed_after_exit
+                # Only a read started after writer exit can also serve as the final source readback.
+                stopped = writers_exited()
                 observation = host.raw("codex.worktree.managed.read", selector, gateway_envelope=True)
                 removal_id, completed = observe_worktree_removal(observation, worktree_id, project, removal_id)
+                source_observed_after_exit = stopped and completed is not None
                 return completed
 
             removed = wait_until(observe_removal, self.options.timeout_seconds, "Host removal observation")
@@ -1516,10 +1333,10 @@ path = {q(str(self.root / name))}
         require(operation["project_id"] == project and operation["result"]["oid"] == tip
                 and operation["result"]["worktree_id"] == worktree["resolved"]["worktree_id"], operation)
         require(not path.exists(), f"Host still has the removed checkout: {path}")
-        wait_until(lambda: all(exited(pid) for pid in [peer["pid"], *child_pids[:2]]), 15,
-                   "Removed worktree still has its vendor or supervisor")
-        source = host.call("codex.worktree.managed.read", selector)
-        require(source["state"] == "removed" and source["operation_id"] == removed["operation_id"], source)
+        wait_until(writers_exited, 15, "Removed worktree still has its vendor or supervisor")
+        if not source_observed_after_exit:
+            source = host.call("codex.worktree.managed.read", selector)
+            require(source["state"] == "removed" and source["operation_id"] == removed["operation_id"], source)
         recovery = self.root / "worktree-recovery"
         repositories = [entry.parent for entry in recovery.rglob("HEAD") if (entry.parent / "objects").is_dir()]
         require(any(subprocess.run(
@@ -1604,27 +1421,51 @@ path = {q(str(self.root / name))}
         self.record("caller-revocation-isolated-and-durable-provider-revocation-terminated-peer")
 
     def registered_container(self):
-        self.catalog_permissions()
-        self.scoped_worktree_permissions()
-        for name, check, settings in (
+        cases = (
+            ("scoped", "scoped_worktree_permissions", {}),
+            ("catalog", "catalog_permissions", {}),
             ("plugin-use", "plugin_use_permissions", {}),
-            ("cold", "cold_catalog_and_reads", {}),
             ("single-project", "project_selection", {"project_count": 1}),
             ("no-project", "project_selection", {"project_count": 0}),
             ("callbacks-disabled", "callbacks_disabled", {"host_services": False}),
             ("wildcard", "wildcard_fallback", {"wildcard": True}),
-        ):
-            options = SimpleNamespace(**vars(self.options))
-            options.output_directory = self.root / "registered-scenarios" / name
-            scenario = Fixture(options, **settings)
-            scenario.steps = self.steps
+        )
+        # Each case owns a Host database, authorization state, Git repositories and processes.
+        failure = None
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            pending = [
+                (name, executor.submit(self.registered_scenario, name, check, settings))
+                for name, check, settings in cases
+            ]
             try:
-                scenario.setup()
-                getattr(scenario, check)()
-            finally:
-                self.last_tool_call = scenario.last_tool_call
-                require(not (errors := scenario.cleanup()), errors)
-        self.registered_restart_and_revocation()
+                self.registered_restart_and_revocation()
+            except Exception as error:
+                failure = error
+            for name, future in pending:
+                steps, last_tool_call, error, cleanup_errors = future.result()
+                self.steps.extend(steps)
+                if failure is None and (error or cleanup_errors):
+                    self.last_tool_call = last_tool_call
+                    detail = f"{name}: {error}" if error else name
+                    if cleanup_errors:
+                        detail += f" (cleanup: {cleanup_errors})"
+                    failure = RuntimeError(detail)
+        if failure is not None:
+            raise failure
+
+    def registered_scenario(self, name, check, settings):
+        options = SimpleNamespace(**vars(self.options))
+        options.output_directory = self.root / "registered-scenarios" / name
+        scenario = Fixture(options, **settings)
+        failure = None
+        try:
+            scenario.setup()
+            getattr(scenario, check)()
+        except Exception as error:
+            failure = error
+        finally:
+            cleanup_errors = scenario.cleanup()
+        return scenario.steps, scenario.last_tool_call, failure, cleanup_errors
 
     def registered_restart_and_revocation(self):
         marker = "caller project fixture\n"
