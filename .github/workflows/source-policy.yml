@@ -12,6 +12,6 @@ concurrency:
   cancel-in-progress: true
 jobs:
   policy:
-    uses: computer-mcp/github-workflows/.github/workflows/policy.yml@fd25fcface41732fda099017c6945912366fc7c1
+    uses: computer-mcp/github-workflows/.github/workflows/policy.yml@d1235cc8d2d86df99770c30b5a0b64469085e931
     with:
       declaration-revision: 5c54a40cb7953db7472ebbefd3db608036b7b3ab
