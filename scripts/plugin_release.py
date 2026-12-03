@@ -82,11 +82,12 @@ class GitHub:
         self.token = token
         self.opener = build_opener(SafeRedirect())
 
-    def _request(self, method, path, data=None, content_type="application/json", binary=False):
+    def _request(self, method, path, data=None, content_type="application/json", *,
+                 accept="application/vnd.github+json", binary=False):
         host = "https://uploads.github.com" if method == "POST" and "/assets?" in path else "https://api.github.com"
         require(path.startswith("/repos/") and not path.startswith("//"), "Invalid GitHub API path")
         headers = {"Authorization": f"Bearer {self.token}", "X-GitHub-Api-Version": "2022-11-28",
-                   "Accept": "application/octet-stream" if binary else "application/vnd.github+json",
+                   "Accept": accept,
                    "Content-Type": content_type}
         body = data if isinstance(data, bytes) else json.dumps(data).encode() if data is not None else None
         try:
@@ -111,8 +112,8 @@ class GitHub:
                 return result
         raise ReleaseError("GitHub pagination exceeded its limit")
 
-    def download(self, path):
-        return self._request("GET", path, binary=True)
+    def download(self, path, *, accept):
+        return self._request("GET", path, accept=accept, binary=True)
 
     def send(self, method, path, data=None, content_type="application/json"):
         return self._request(method, path, data, content_type)
@@ -258,7 +259,7 @@ def get_ci_files(api, repository, commit, ci, declared, recovering=False):
             names = [name for name in declared if artifact.get("name") == name[:-4] + "-" + commit]
             require(len(names) == 1, "CI artifact name differs from the manifest")
             name = names[0]
-            data = api.download(f"{root}/actions/artifacts/{source['id']}/zip")
+            data = api.download(f"{root}/actions/artifacts/{source['id']}/zip", accept="application/vnd.github+json")
         except APIError as error:
             if recovering and error.status in (404, 410):
                 raise ReleaseError(recovery) from None
@@ -296,7 +297,7 @@ def release_assets(api, root, release):
 
 def read_asset(api, root, asset):
     require(asset.get("state") == "uploaded", "Release asset is incomplete")
-    data = api.download(f"{root}/releases/assets/{asset['id']}")
+    data = api.download(f"{root}/releases/assets/{asset['id']}", accept="application/octet-stream")
     require(sha256(data) == digest_value(asset.get("digest")) and len(data) == asset.get("size"),
             "Release asset download differs from its API digest or size")
     return data
