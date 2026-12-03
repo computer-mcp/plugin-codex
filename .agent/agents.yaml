@@ -1,0 +1,12 @@
+version: 1
+sources:
+  computer-mcp:
+    url: https://github.com/computer-mcp/.github
+    requirement: {branch: master}
+    subpath: .agent
+components:
+  - kind: instructions
+    agents: [claude-code, codex]
+    sections:
+      - {name: guide}
+      - {name: shared/plugin-rules, source: computer-mcp}
