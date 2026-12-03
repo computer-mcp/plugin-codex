@@ -114,7 +114,7 @@ jobs:
   validate:
     if: always()
     needs: [package, interop]
-    uses: computer-mcp/github-workflows/.github/workflows/result.yml@fd25fcface41732fda099017c6945912366fc7c1
+    uses: computer-mcp/github-workflows/.github/workflows/result.yml@d1235cc8d2d86df99770c30b5a0b64469085e931
     with:
       needs-json: ${{ toJSON(needs) }}
       optional-jobs: ${{ needs.package.outputs.interop == 'false' && '["interop"]' || '[]' }}
