@@ -33,6 +33,8 @@ def check_release_workflow(root):
 
     require(set(jobs) == {"verify", "publish", "notify-catalog"}, "Unexpected release job graph")
     require("\npermissions: {}\n" in source, "Release permissions must default to none")
+    require("  group: plugin-release-${{ inputs.release_tag || github.run_id }}\n  queue: max\n" in source,
+            "Release workflows must queue writers by tag")
     verify, publish, notify = (jobs[name] for name in ("verify", "publish", "notify-catalog"))
     require("    permissions:\n      contents: read\n      actions: read\n" in verify,
             "Verification requires read-only contents and actions")
@@ -42,7 +44,9 @@ def check_release_workflow(root):
             "Verification must execute the workflow revision without persisted credentials")
     require("scripts/plugin_release.py verify" in verify and "--publish" in verify,
             "Verification must assemble both publication and dry-run bundles")
-    require("    if: inputs.publish\n    needs: verify\n" in publish
+    require("      public_release: ${{ steps.bundle.outputs.public_release }}\n" in verify,
+            "Verification must report an observed public release")
+    require("    if: inputs.publish && needs.verify.outputs.public_release == 'false'\n    needs: verify\n" in publish
             and "    permissions:\n      contents: write\n" in publish,
             "Only publication may write after verification")
     require("actions: read" not in publish and "secrets" not in publish

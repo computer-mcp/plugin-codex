@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       source_run:
-        description: Accepted successful CI run ID (frozen receipt takes precedence on recovery)
+        description: Accepted successful CI run ID
         type: string
         required: true
       release_tag:
@@ -15,6 +15,9 @@ on:
         type: boolean
         default: false
 permissions: {}
+concurrency:
+  group: plugin-release-${{ inputs.release_tag || github.run_id }}
+  queue: max
 jobs:
   verify:
     if: github.repository == 'computer-mcp/plugin-codex' && github.ref == 'refs/heads/master'
@@ -28,6 +31,7 @@ jobs:
       asset_digests: ${{ steps.bundle.outputs.asset_digests }}
       helper_digest: ${{ steps.bundle.outputs.helper_digest }}
       tag: ${{ steps.bundle.outputs.tag }}
+      public_release: ${{ steps.bundle.outputs.public_release }}
     steps:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -71,7 +75,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   publish:
-    if: inputs.publish
+    if: inputs.publish && needs.verify.outputs.public_release == 'false'
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -89,7 +89,6 @@ class FakeGitHub:
         self.tag_commit = COMMIT
         self.verified = True
         self.reason = "valid"
-        self.immutability = {"enabled": True, "enforced_by_owner": False}
         self.install_artifact(20, archives)
 
     def run(self, **changes):
@@ -125,8 +124,6 @@ class FakeGitHub:
         route = self._record("GET", path)
         if route == "":
             result = {"default_branch": "main"}
-        elif route == "/immutable-releases":
-            result = self.immutability
         elif route.startswith("/contents/computer-mcp-plugin.toml?"):
             assert parse_qs(urlsplit(route).query) == {"ref": [self.tag_commit]}
             result = {"type": "file", "encoding": "base64", "content": base64.b64encode(self.manifest).decode()}
@@ -198,7 +195,7 @@ class FakeGitHub:
     def publish_release(self, release_id=50):
         item = self.releases[release_id]
         if item["draft"]:
-            item.update(draft=False, immutable=self.immutability.get("enabled") is True)
+            item.update(draft=False, immutable=False)
         return item
 
     def add_asset(self, name, data=b"", state="uploaded", release_id=50):
@@ -217,14 +214,11 @@ class FakeGitHub:
             step = parse_qs(urlsplit(route).query)["name"][0]
         elif method == "PATCH":
             step = "publish"
-        elif method == "DELETE":
-            step = "delete"
         else:
             raise AssertionError((method, route))
         self._failure(step, "before")
         if step != "draft":
-            release_id = (self.assets[int(route.split("/")[3])]["release_id"] if step == "delete"
-                          else int(route.split("/")[2]))
+            release_id = int(route.split("/")[2])
             if self.releases[release_id].get("immutable") is True:
                 raise release.APIError(422, path)
         self.writes.append((step, copy.deepcopy(data)))
@@ -236,11 +230,6 @@ class FakeGitHub:
             if data.get("draft") is False:
                 self.publish_release(result["id"])
             result.update(data)
-        elif step == "delete":
-            asset_id = int(route.split("/")[3])
-            del self.assets[asset_id]
-            del self.asset_bytes[asset_id]
-            result = None
         else:
             release_id = int(route.split("/")[2])
             assert not any(item["name"] == step for item in self.assets.values())
@@ -290,7 +279,9 @@ class ReleaseTests(unittest.TestCase):
         outputs = self.verify()
         self.assertEqual(self.api.writes, [])
         self.assertEqual(self.publish(), {"published": "true", "release_id": "50", "tag": TAG})
-        self.assertIs(self.api.releases[50]["immutable"], True)
+        self.assertFalse(any(method == "DOWNLOAD" and "/releases/assets/" in path
+                             for method, path in self.api.calls))
+        self.assertIs(self.api.releases[50]["immutable"], False)
         self.assertEqual([step for step, _ in self.api.writes],
                          ["draft", release.RECEIPT, ARCHIVE, NATIVE, release.SUMS, "publish"])
         self.assertEqual(self.api.releases[50]["body"], "Operator acceptance notes")
@@ -322,73 +313,29 @@ class ReleaseTests(unittest.TestCase):
                     self.api.fail = (step, when)
                     with self.assertRaises(release.APIError):
                         self.publish()
+                    before_retry = copy.deepcopy(self.api.writes)
                     self.assertEqual(self.publish()["published"], "true")
+                    if (step, when) == ("publish", "after"):
+                        self.assertEqual(self.api.writes, before_retry)
                     self.assertEqual({item["name"]: self.api.asset_bytes[item["id"]]
                                       for item in self.api.assets.values()}, expected)
 
-    def test_partial_upload_then_ci_rerun_recovers_identical_frozen_bundle(self):
-        self.verify()
+    def test_draft_recovery_requires_same_ci_and_workflow(self):
+        self.frozen_draft()
         original = self.files()
-        self.api.fail = (ARCHIVE, "before")
-        with self.assertRaises(release.APIError):
-            self.publish()
-        self.api.rerun_ci(native_files(payload=b"new CI bytes"))
-        self.api.runs[10]["conclusion"] = "failure"
-        self.api.calls.clear()
-        self.verify_again(source_run=999, workflow_ref=WORKFLOW_REF + "-updated", workflow_sha="d" * 40)
+        self.verify_again()
         self.assertEqual(self.files(self.root / "recovered"), original)
-        self.assertIn(("GET", API_ROOT + "/actions/runs/10/attempts/1"), self.api.calls)
-        self.assertIn(("DOWNLOAD", API_ROOT + "/actions/artifacts/20/zip"), self.api.calls)
-        self.assertFalse(any(path.endswith("/actions/runs/10") or "/attempts/2" in path
-                             or "/actions/runs/999" in path for _, path in self.api.calls))
-        self.output = self.root / "recovered"
-        self.publish()
-        self.assertEqual([name for name, _ in self.api.writes].count(release.RECEIPT), 1)
+        self.api.rerun_ci(native_files(payload=b"new CI bytes"))
+        self.assert_no_writes(lambda: self.verify(output=self.root / "changed-ci"), "conflicts")
+        self.api.runs[10] = self.api.attempts[10, 1]
+        self.assert_no_writes(lambda: self.verify(output=self.root / "changed-workflow", workflow_sha="d" * 40),
+                              "conflicts")
 
-    def test_recovery_refuses_invalid_or_missing_historical_attempt(self):
+    def test_starter_asset_requires_operator_resolution(self):
         self.frozen_draft()
-        for field, value in (("event", "workflow_dispatch"), ("head_branch", "other"),
-                             ("head_sha", "d" * 40), ("path", ".github/workflows/other.yml"),
-                             ("head_repository", {"full_name": "fork/plugin"}),
-                             ("conclusion", "failure"), ("status", "in_progress"),
-                             ("id", 99), ("run_attempt", 99)):
-            with self.subTest(field=field), patch.dict(self.api.attempts[10, 1], {field: value}):
-                self.assert_no_writes(self.verify_again, "CI must|Recorded CI attempt")
-        del self.api.attempts[10, 1]
-        self.assert_no_writes(self.verify_again, "Cannot validate recorded CI attempt.*404")
-
-    def test_recovery_refuses_artifact_outside_recorded_attempt(self):
-        self.frozen_draft()
-        self.api.artifacts[20]["created_at"] = "2026-01-02T00:05:00Z"
-        self.assert_no_writes(self.verify_again, "not created within the recorded CI attempt")
-
-    def test_starters_at_every_upload_position_are_replaced_only_in_drafts(self):
-        self.verify()
-        files = self.files()
-        for name in (release.RECEIPT, ARCHIVE, NATIVE, release.SUMS):
-            with self.subTest(name=name):
-                self.api = FakeGitHub(self.native)
-                self.api.add_draft()
-                if name != release.RECEIPT:
-                    self.api.add_asset(release.RECEIPT, files[release.RECEIPT])
-                self.api.add_asset(name, b"partial", state="starter")
-                self.publish()
-                self.assertIn("delete", [step for step, _ in self.api.writes])
-                self.assertEqual({item["name"]: self.api.asset_bytes[item["id"]]
-                                  for item in self.api.assets.values()}, files)
-
-    def test_starter_deletion_failure_before_and_after_is_recoverable(self):
-        self.frozen_draft()
-        for when in ("before", "after"):
-            with self.subTest(when=when):
-                self.api.add_asset(ARCHIVE, state="starter")
-                self.api.fail = ("delete", when)
-                with self.assertRaises(release.APIError):
-                    self.publish()
-                self.publish()
-                self.api = FakeGitHub(self.native)
-                self.api.add_draft()
-                self.api.add_asset(release.RECEIPT, self.files()[release.RECEIPT])
+        self.api.add_asset(ARCHIVE, b"partial", state="starter")
+        self.assert_no_writes(self.verify_again, "operator must resolve")
+        self.assert_no_writes(self.publish, "operator must resolve")
 
     def test_completed_conflicting_digest_size_or_state_is_never_replaced(self):
         self.verify()
@@ -400,29 +347,82 @@ class ReleaseTests(unittest.TestCase):
                     self.api.add_asset(name, self.files()[name])[field] = value
                     self.assert_no_writes(self.publish, "conflicts")
 
-    def test_expired_or_missing_recorded_artifact_reports_explicit_recovery(self):
-        self.frozen_draft()
-        for missing in (False, True):
-            with self.subTest(missing=missing):
-                self.api.artifacts[20]["expired"] = True
-                if missing:
-                    del self.api.artifacts[20]
-                self.assert_no_writes(self.verify_again, "delete the unpublished draft.*fresh successful CI")
-
-    def test_published_rerun_needs_no_ci_retention_and_performs_no_writes(self):
+    def test_public_repeat_reconstructs_from_ci_and_is_read_only(self):
         self.verify()
-        expected = self.files()
         self.publish()
-        self.api.artifacts.clear()
-        self.api.attempts.clear()
         self.api.calls.clear()
         self.api.writes.clear()
-        self.verify_again(source_run=999, workflow_sha="d" * 40)
-        self.assertEqual(self.files(self.root / "recovered"), expected)
-        self.output = self.root / "recovered"
+        result = self.verify_again()
+        self.assertEqual(result["public_release"], "true")
+        self.assertEqual(self.files(self.root / "recovered"), self.files())
+        self.assertIn(("DOWNLOAD", API_ROOT + "/actions/artifacts/20/zip"), self.api.calls)
+        for asset in self.api.assets.values():
+            self.assertEqual(self.api.calls.count(("DOWNLOAD", API_ROOT + f"/releases/assets/{asset['id']}")), 1)
+        self.assertFalse(any("immutable-releases" in path for _, path in self.api.calls))
         self.assertEqual(self.publish()["published"], "true")
+        outputs = self.root / "workflow-output"
+        arguments = [str(SCRIPT), "verify", "--repository", REPOSITORY, "--source-run", "10",
+                     "--tag", TAG, "--publish", "true", "--workflow-ref", WORKFLOW_REF,
+                     "--workflow-sha", WORKFLOW_SHA, "--output", str(self.root / "workflow-assets")]
+        with patch.object(sys, "argv", arguments), patch.dict(os.environ, {"GH_TOKEN": "fake",
+                "GITHUB_OUTPUT": str(outputs)}), patch.object(release, "GitHub", return_value=self.api), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(release.main(), 0)
+        self.api.releases.clear()
+        self.assertIn("public_release=true\n", outputs.read_text())
+        self.assertIn("needs.verify.outputs.public_release == 'false'", workflow_job("publish"))
         self.assertEqual(self.api.writes, [])
-        self.assertFalse(any("/actions/" in path for _, path in self.api.calls))
+
+    def test_public_repeat_refuses_expired_ci_or_changed_workflow(self):
+        self.verify()
+        self.publish()
+        self.api.writes.clear()
+        self.api.artifacts[20]["expired"] = True
+        self.assert_no_writes(self.verify_again, "expired")
+        self.api.artifacts[20]["expired"] = False
+        self.assert_no_writes(lambda: self.verify(output=self.root / "other", workflow_sha="d" * 40), "conflicts")
+        self.api.runs[11] = self.api.run(id=11)
+        self.api.attempts[11, 1] = self.api.run(id=11)
+        self.api.install_artifact(21, self.native, workflow_run={"id": 11, "head_sha": COMMIT})
+        self.assert_no_writes(lambda: self.verify(output=self.root / "other-run", source_run=11), "conflicts")
+
+    def test_selected_attempt_must_be_available_and_valid(self):
+        for field, value in (("head_sha", "d" * 40), ("status", "in_progress"),
+                             ("conclusion", "failure"), ("run_attempt", 2)):
+            with self.subTest(field=field), patch.dict(self.api.attempts[10, 1], {field: value}):
+                self.assert_no_writes(self.verify, "CI must|Recorded CI attempt")
+        del self.api.attempts[10, 1]
+        self.assert_no_writes(self.verify, "Cannot validate recorded CI attempt.*404")
+
+    def test_public_repeat_rejects_self_consistent_replaced_assets(self):
+        self.verify()
+        self.publish()
+        receipt = json.loads(self.files()[release.RECEIPT])
+        replacement = native_files(payload=b"manually replaced")
+        receipt["archives"] = [dict(release.file_record(ARCHIVE, replacement[ARCHIVE]),
+                                    native_receipt=release.file_record(NATIVE, replacement[NATIVE]))]
+        forged = release.assemble(receipt, replacement)
+        for asset in self.api.assets.values():
+            data = forged[asset["name"]]
+            self.api.asset_bytes[asset["id"]] = data
+            asset.update(digest="sha256:" + release.sha256(data), size=len(data))
+        self.api.writes.clear()
+        self.assert_no_writes(self.verify_again, "conflicts")
+
+    def test_publication_readback_detects_asset_changes_after_publish(self):
+        self.verify()
+        original = self.api.send
+
+        def send(method, path, data=None, content_type="application/json"):
+            result = original(method, path, data, content_type)
+            if method == "PATCH":
+                asset = next(item for item in self.api.assets.values() if item["name"] == ARCHIVE)
+                asset["digest"] = "sha256:" + "0" * 64
+            return result
+
+        with patch.object(self.api, "send", side_effect=send), \
+                self.assertRaisesRegex(release.ReleaseError, "conflicts"):
+            self.publish()
 
     def test_published_assets_cannot_be_incomplete_conflicting_or_unexpected(self):
         self.verify()
@@ -442,53 +442,6 @@ class ReleaseTests(unittest.TestCase):
                 else:
                     asset["digest"] = "sha256:" + "0" * 64
                 self.assert_no_writes(self.publish, "incomplete|conflicts|unexpected")
-
-    def test_repository_immutability_must_be_verifiable_and_enabled(self):
-        self.verify()
-        for enabled in (False, None):
-            with self.subTest(enabled=enabled):
-                self.api.immutability["enabled"] = enabled
-                self.assert_no_writes(self.publish, "Enable release immutability")
-        original = self.api.get
-        def get(path):
-            if path.endswith("/immutable-releases"):
-                raise release.APIError(403, path)
-            return original(path)
-        with patch.object(self.api, "get", side_effect=get):
-            self.assert_no_writes(self.publish, "Cannot verify repository release immutability")
-
-    def test_public_but_mutable_release_is_refused_even_after_setting_enabled(self):
-        self.verify()
-        self.api.immutability["enabled"] = False
-        self.api.add_draft()
-        self.api.publish_release()
-        self.api.immutability["enabled"] = True
-        self.assert_no_writes(self.publish, "public but mutable")
-        self.assert_no_writes(self.verify_again, "public but mutable")
-
-    def test_publish_requires_immutable_true_in_publication_response(self):
-        self.verify()
-        original = self.api.send
-        def send(method, path, data=None, content_type="application/json"):
-            result = original(method, path, data, content_type)
-            if method == "PATCH":
-                result["immutable"] = False
-            return result
-        with patch.object(self.api, "send", side_effect=send):
-            with self.assertRaisesRegex(release.ReleaseError, "public but mutable"):
-                self.publish()
-
-    def test_publication_race_is_blocked_by_immutable_release_server(self):
-        self.verify()
-        self.api.add_draft()
-        original = self.api.send
-        def send(method, path, data=None, content_type="application/json"):
-            if method == "POST" and "/assets?" in path:
-                self.api.publish_release()
-            return original(method, path, data, content_type)
-        with patch.object(self.api, "send", side_effect=send), self.assertRaises(release.APIError):
-            self.publish()
-        self.assertEqual(self.api.assets, {})
 
     def test_tag_signature_annotation_and_exact_target_are_required(self):
         for field, value, pattern in (("tag_type", "commit", "annotated"),
@@ -639,7 +592,7 @@ class ReleaseTests(unittest.TestCase):
                 patch.object(release, "GitHub", return_value=self.api), redirect_stdout(output):
             self.assertEqual(release.main(), 0)
         self.assertIn("signed annotated v0.2.0", output.getvalue())
-        self.assertIn("immutable published Release", output.getvalue())
+        self.assertIn("manual acceptance in Release notes", output.getvalue())
         self.assertEqual(self.api.writes, [])
 
     def test_receipt_validation_rejects_noncanonical_or_invalid_provenance(self):
@@ -665,7 +618,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         source = WORKFLOW.read_text()
         mutations = [
             ("      contents: read", "      contents: write"),
-            ("    if: inputs.publish\n", "    if: always()\n"),
+            ("needs.verify.outputs.public_release == 'false'", "true"),
+            ("      public_release: ${{ steps.bundle.outputs.public_release }}", ""),
+            ("  queue: max\n", "  cancel-in-progress: true\n"),
             ("needs.verify.outputs.artifact_id", "github.run_attempt"),
             ("needs.verify.outputs.asset_digests", "inputs.asset_digests"),
             ("needs.publish.outputs.published == 'true'", "always()"),
@@ -718,12 +673,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
             with patch.dict(os.environ, environment), patch.object(subprocess, "run", side_effect=run_helper), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 if attempt == 1:
-                    case.api.fail = (release.SUMS, "before")
+                    case.api.fail = ("publish", "after")
                     with self.assertRaises(subprocess.CalledProcessError):
                         exec(compile(script, str(WORKFLOW), "exec"), {})
                 else:
+                    writes_before_retry = copy.deepcopy(case.api.writes)
                     exec(compile(script, str(WORKFLOW), "exec"), {})
                     self.assertIn("published=true", (runner / "output").read_text())
+                    self.assertEqual(case.api.writes, writes_before_retry)
         self.assertEqual({item["name"]: case.api.asset_bytes[item["id"]]
                           for item in case.api.assets.values()}, expected)
 

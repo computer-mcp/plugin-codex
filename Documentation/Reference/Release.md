@@ -8,7 +8,7 @@ Candidate runtime acceptance and Release notes require an operator.
 Version rules are in this repository's
 [VERSIONING.md](https://github.com/computer-mcp/plugin-codex/blob/master/VERSIONING.md),
 which adopts the organization's rules and records the native artifact promotion
-exception. This reference records release facts, procedures and checks.
+and editable-asset exceptions. This reference records release facts, procedures and checks.
 
 ## Components and Version Sources
 
@@ -212,7 +212,7 @@ python3 -m unittest discover -s Tests -p 'test_host_acceptance.py' -v
 
    The dry run checks the source manifest, positive integer `plugin_api`,
    declared archive set, CI attempt and artifact digests, native inventories,
-   byte-identical manifests and repository release immutability. It omits tag
+   and byte-identical manifests. It omits tag
    and signature checks and reads no catalog secret. Inspect the `assets/`
    directory in the `plugin-release-<run-id>-<attempt>` Actions artifact.
 3. Accept those exact archive bytes through the runtime checks above and record
@@ -227,8 +227,7 @@ python3 -m unittest discover -s Tests -p 'test_host_acceptance.py' -v
    ```
 
    Verification checks GitHub's tag signature result, the tag's commit and the
-   manifest version, and refuses if repository release immutability is disabled
-   or cannot be verified. The verification job has only `contents: read` and
+   manifest version. The verification job has only `contents: read` and
    `actions: read`, receives no secrets, executes the release workflow's
    revision, and treats the accepted source and CI files as data. Only the
    publishing job has `contents: write`; it downloads the verified bundle by its
@@ -242,10 +241,12 @@ the organization's
 [release content contract](https://github.com/computer-mcp/.github/blob/master/VERSIONING.md#plugin-release-contents)
 and [Codex promotion contract](https://github.com/computer-mcp/.github/blob/master/VERSIONING.md#codex-promotion-exception).
 
-Publication uploads the unified receipt first to freeze provenance, then the
-archives and native receipts, then checksums. Every asset's API size and SHA-256
-must match before the draft becomes public. The publication response must report
-`immutable: true`. Release notes remain operator-owned.
+Publication uploads the unified receipt first, then the archives and native
+receipts, then checksums. It verifies every asset's API state, size and SHA-256
+before and after publication. Release notes remain operator-owned. Workflows
+for the same tag are queued, and maintainers edit attachments only after the
+workflow finishes. A manual replacement must include corresponding provenance
+and checksum files. Consumer digest changes require separate approval.
 
 ### Catalog notification
 
@@ -275,20 +276,20 @@ dependent job only after confirmed publication. Only that job receives
 
 Use **Re-run failed jobs** after a failed publication. A publish-only retry uses
 the original bundle artifact ID and digest outputs, including after a workflow
-run attempt changes. If verification reruns, a complete uploaded draft receipt
-wins over `source_run`: recovery validates its recorded successful historical CI
-attempt, fetches each artifact by its recorded ID and digest, and reproduces the
-same receipt and checksums. It never selects a newer CI attempt or changes the
-recorded workflow identity.
+run attempt changes. If publication succeeded but its response or readback
+failed, a publish-only retry checks the public release against that bundle and
+allows catalog notification without modifying the release. When verification
+reruns, it reconstructs the complete
+bundle from the supplied successful `source_run`, its latest attempt's exact
+artifacts, native receipts and the current trusted workflow revision. The
+existing assets must match those bytes. Expired, missing or conflicting CI and
+asset evidence fails visibly. Resolve stale or incomplete draft assets manually
+before retrying. Matching completed assets are retained.
 
-Expected `starter` assets can be deleted and uploaded again only while the
-Release is a draft. Matching completed assets are retained. Unexpected names,
-conflicting digests or sizes, or an invalid historical attempt fail without
-replacement. If a recorded artifact expired or disappeared, delete the
-unpublished draft, obtain fresh successful CI artifacts, and dispatch publication
-again to start a new assembly. For an existing public Release, a rerun checks
-the exact asset set against the frozen receipt, requires `immutable: true`,
-and reports it already published without writes or reliance on CI retention.
+Verification of an existing public Release is read-only and skips publication
+and catalog notification. This includes a Release removed after verification.
+Public attachments and their receipts can be edited, so they are checked against
+the independently reconstructed bundle.
 
 For a missed or failed catalog notification, rerun only the notifier or dispatch:
 
@@ -319,10 +320,9 @@ Changes to compiled source, dependencies or packaging inputs require a new
 archive, including changes to the shipped manual. Local rechecks after
 checker-only changes can use unchanged archive bytes with the new checker
 revision recorded separately.
-Publication still uses source CI artifacts for the exact accepted commit and
-the provenance frozen in the draft receipt. A new CI identity can be selected
-before provenance freezes or after deleting an unpublished draft, as described
-in [Retry](#retry).
+Publication uses source CI artifacts for the exact accepted commit. A retry
+requires the existing assets to match the supplied CI run and workflow, as
+described in [Retry](#retry).
 
 Source tests do not replace installed-package or authenticated runtime evidence.
 Preserve failed results and distinguish fixture, product and external failures.
@@ -338,7 +338,7 @@ operator decision.
 | Release workflow validation | `python3 scripts/check-workflow.py --check-release-workflow` and `python3 -m unittest discover -s Tests -p 'test_*.py'` | Local files; no host, vendor or credentials |
 | Candidate build | `python3 scripts/package.py --output dist --configuration release` | Local build tools and resolved dependencies; new output directory |
 | Archive and runtime acceptance | [Runtime acceptance](#runtime-acceptance) | Verified archive, installed host and vendor; authorized file-store login for full mode |
-| Dry run and publication | [Publish](#publish) | Actions dispatch; verified immutable-release setting; publication job has contents write access |
+| Dry run and publication | [Publish](#publish) | Actions dispatch; publication job has contents write access |
 | Interrupted-run recovery and catalog status | [Retry](#retry) | Actions access; catalog authority isolated to the notifier |
 | Install, upgrade and rollback | [Installation](Installation.md) | Host owner authority |
 | Cleanup | Manual inventory and removal after confirming inactivity and cleanup receipts | Ownership of each disposable output |
