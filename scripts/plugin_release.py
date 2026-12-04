@@ -238,32 +238,25 @@ def select_ci(api, repository, commit, run_id, declared):
             "artifacts": sorted(selected, key=lambda item: item["id"])}
 
 
-def get_ci_files(api, repository, commit, ci, declared, recovering=False):
+def get_ci_files(api, repository, commit, ci, declared):
     root = repository_path(repository)
-    recovery = ("Recorded CI artifact is expired or missing; delete the unpublished draft release, "
-                "obtain fresh successful CI artifacts, then rerun release.yml to select fresh CI provenance")
     require(len(ci["artifacts"]) == len(declared), "Expected one CI artifact per declared archive")
     attempt = check_attempt(api, root, repository, commit, ci["run_id"], ci["run_attempt"])
     files = {}
     for source in ci["artifacts"]:
-        try:
-            artifact = api.get(f"{root}/actions/artifacts/{source['id']}")
-            if artifact.get("expired"):
-                raise APIError(410, "recorded CI artifact")
-            require(artifact.get("id") == source["id"] and artifact.get("digest") == source["digest"],
-                    "CI artifact digest or ID conflicts with provenance")
-            require(artifact.get("workflow_run", {}).get("id") == ci["run_id"]
-                    and artifact.get("workflow_run", {}).get("head_sha") == commit,
-                    "CI artifact belongs to another run or commit")
-            require(within_attempt(artifact, attempt), "CI artifact was not created within the recorded CI attempt")
-            names = [name for name in declared if artifact.get("name") == name[:-4] + "-" + commit]
-            require(len(names) == 1, "CI artifact name differs from the manifest")
-            name = names[0]
-            data = api.download(f"{root}/actions/artifacts/{source['id']}/zip", accept="application/vnd.github+json")
-        except APIError as error:
-            if recovering and error.status in (404, 410):
-                raise ReleaseError(recovery) from None
-            raise
+        artifact = api.get(f"{root}/actions/artifacts/{source['id']}")
+        if artifact.get("expired"):
+            raise APIError(410, "recorded CI artifact")
+        require(artifact.get("id") == source["id"] and artifact.get("digest") == source["digest"],
+                "CI artifact digest or ID conflicts with provenance")
+        require(artifact.get("workflow_run", {}).get("id") == ci["run_id"]
+                and artifact.get("workflow_run", {}).get("head_sha") == commit,
+                "CI artifact belongs to another run or commit")
+        require(within_attempt(artifact, attempt), "CI artifact was not created within the recorded CI attempt")
+        names = [name for name in declared if artifact.get("name") == name[:-4] + "-" + commit]
+        require(len(names) == 1, "CI artifact name differs from the manifest")
+        name = names[0]
+        data = api.download(f"{root}/actions/artifacts/{source['id']}/zip", accept="application/vnd.github+json")
         require(sha256(data) == digest_value(source["digest"]), "Downloaded CI artifact digest mismatch")
         contents = zip_entries(data)
         require(set(contents) == {name, "receipt.json"}, "CI artifact must contain its native archive and receipt.json")
@@ -281,11 +274,6 @@ def find_release(api, root, tag):
     matches = [release for release in api.list(f"{root}/releases") if release.get("tag_name") == tag]
     require(len(matches) <= 1, "Multiple releases for the tag")
     return matches[0] if matches else None
-
-
-def check_immutable_release(release):
-    require(release.get("immutable") is True,
-            "Release is public but mutable; the repository owner must handle it (immutable: true required)")
 
 
 def release_assets(api, root, release):
@@ -377,24 +365,14 @@ def assemble(receipt, native_files):
     return files
 
 
-def check_assets(assets, files, draft, complete=False):
+def check_assets(assets, files, complete=False):
     require(set(assets) <= set(files), "Release contains unexpected assets")
     if complete:
         require(set(assets) == set(files), "Release asset set is incomplete")
     for name, asset in assets.items():
-        if asset.get("state") == "starter" and draft and not complete:
-            continue
         require(asset.get("state") == "uploaded" and asset.get("digest") == "sha256:" + sha256(files[name])
-                and asset.get("size") == len(files[name]), f"Completed release asset conflicts: {name}")
-
-
-def check_repository_immutability(api, root):
-    try:
-        immutable = api.get(f"{root}/immutable-releases")
-    except APIError as error:
-        raise ReleaseError(f"Cannot verify repository release immutability: {error}") from None
-    require(immutable.get("enabled") is True,
-            "Enable release immutability in the plugin repository before publishing")
+                and asset.get("size") == len(files[name]),
+                f"Release asset conflicts or is incomplete: {name}; operator must resolve it")
 
 
 def verify_native_files(files, manifest, parent):
@@ -432,47 +410,35 @@ def verify(api, repository, source_run, tag, publish, workflow_ref, workflow_sha
             "Release source manifest must be a file with base64 contents")
     manifest_bytes = base64.b64decode(source["content"])
     info, declared = manifest_info(tomllib.loads(manifest_bytes.decode()), tag)
-    check_repository_immutability(api, root)
     release = find_release(api, root, tag)
-    if release:
-        if release["draft"]:
-            require(release["target_commitish"] == commit, "Draft release target differs from the verified commit")
-        else:
-            check_immutable_release(release)
-    assets = release_assets(api, root, release) if release else {}
-    receipt = None
-    if RECEIPT in assets and assets[RECEIPT].get("state") == "uploaded":
-        receipt = validate_receipt(read_asset(api, root, assets[RECEIPT]))
-        require(all(receipt[key] == value for key, value in info.items())
-                and receipt["tag"] == tag and receipt["commit"] == commit,
-                "Frozen receipt differs from release source")
-    if release and not release["draft"]:
-        require(receipt is not None, "Published release lacks a complete receipt; it cannot be modified")
-        expected = payload_names(receipt) | {RECEIPT, SUMS}
-        require(set(assets) == expected, "Published release asset set differs")
-        native_files = {name: read_asset(api, root, assets[name]) for name in payload_names(receipt)}
-    else:
-        ci = receipt["ci"] if receipt else select_ci(api, repository, commit, source_run, declared)
-        native_files = get_ci_files(api, repository, commit, ci, declared, recovering=receipt is not None)
+    if release and release["draft"]:
+        require(release["target_commitish"] == commit, "Draft release target differs from the verified commit")
+    ci = select_ci(api, repository, commit, source_run, declared)
+    native_files = get_ci_files(api, repository, commit, ci, declared)
     require(not output.exists(), "Release output directory must not exist")
     output.parent.mkdir(parents=True, exist_ok=True)
     verify_native_files(native_files, manifest_bytes, output.parent)
-    if receipt is None:
-        receipt = dict(info, schema=1, tag=tag, commit=commit,
-                       archives=[dict(file_record(name, native_files[name]),
-                                      native_receipt=file_record(name[:-4] + ".receipt.json",
-                                                                 native_files[name[:-4] + ".receipt.json"]))
-                                 for name in declared], ci=ci,
-                       workflow={"ref": workflow_ref, "sha": workflow_sha}, reproduction="ci-artifact-promotion")
+    receipt = dict(info, schema=1, tag=tag, commit=commit,
+                   archives=[dict(file_record(name, native_files[name]),
+                                  native_receipt=file_record(name[:-4] + ".receipt.json",
+                                                             native_files[name[:-4] + ".receipt.json"]))
+                             for name in declared], ci=ci,
+                   workflow={"ref": workflow_ref, "sha": workflow_sha}, reproduction="ci-artifact-promotion")
     require(receipt["workflow"]["ref"].startswith(repository + "/" + WORKFLOW),
             "Receipt workflow belongs to another repository")
     files = assemble(receipt, native_files)
     if release:
-        check_assets(assets, files, release["draft"], complete=not release["draft"])
+        assets = release_assets(api, root, release)
+        check_assets(assets, files, complete=not release["draft"])
+        if not release["draft"]:
+            for name, asset in assets.items():
+                require(read_asset(api, root, asset) == files[name], f"Release asset bytes conflict: {name}")
     output.mkdir()
     for name, data in files.items():
         (output / name).write_bytes(data)
-    return {"commit": commit, "tag": tag or "", "asset_digests": json.dumps(
+    return {"commit": commit, "tag": tag or "",
+            "public_release": "true" if release and not release["draft"] else "false",
+            "asset_digests": json.dumps(
         {name: sha256(data) for name, data in files.items()}, sort_keys=True, separators=(",", ":"))}
 
 
@@ -500,7 +466,6 @@ def publish_bundle(api, repository, directory, expected_digests):
     require(receipt["tag"] is not None, "Cannot publish an untagged dry-run bundle")
     commit, tag = resolve(api, repository, receipt["tag"])
     require(commit == receipt["commit"], "Release tag moved after verification")
-    check_repository_immutability(api, root)
     release = find_release(api, root, tag)
     if release is None:
         release = api.send("POST", f"{root}/releases", {
@@ -511,47 +476,43 @@ def publish_bundle(api, repository, directory, expected_digests):
     def current():
         observed = api.get(f"{root}/releases/{release_id}")
         require(observed["tag_name"] == tag, "Release tag changed")
-        if not observed["draft"]:
-            check_immutable_release(observed)
         return observed
 
     def draft():
         observed = current()
-        require(observed["draft"], "Release became public; rerun to verify its immutable assets")
+        require(observed["draft"], "Release became public; rerun read-only verification")
         require(observed["target_commitish"] == commit, "Draft release target differs from the verified commit")
 
     release = current()
     assets = release_assets(api, root, release)
-    check_assets(assets, files, release["draft"], complete=not release["draft"])
+    check_assets(assets, files, complete=not release["draft"])
     if not release["draft"]:
         return {"published": "true", "release_id": str(release_id), "tag": tag}
     draft()
-    # Receipt-first upload freezes provenance before any archive is exposed.
+    # Upload provenance before the associated archives.
     archives = [item["name"] for item in receipt["archives"]]
     natives = [item["native_receipt"]["name"] for item in receipt["archives"]]
     for name in [RECEIPT, *archives, *natives, SUMS]:
         assets = release_assets(api, root, release)
-        check_assets(assets, files, True)
+        check_assets(assets, files)
         asset = assets.get(name)
         if asset and asset["state"] == "uploaded":
             continue
-        if asset:
-            draft()
-            api.send("DELETE", f"{root}/releases/assets/{asset['id']}")
         draft()
         content_type = "application/zip" if name.endswith(".zip") else "application/json" if name.endswith(".json") else "text/plain"
         uploaded = api.send("POST", f"{root}/releases/{release_id}/assets?{urlencode({'name': name})}",
                             files[name], content_type)
-        check_assets({name: uploaded}, {name: files[name]}, True, complete=True)
+        check_assets({name: uploaded}, {name: files[name]}, complete=True)
     draft()
-    check_assets(release_assets(api, root, release), files, True, complete=True)
+    check_assets(release_assets(api, root, release), files, complete=True)
     require(resolve(api, repository, tag) == (commit, tag), "Release tag moved during publication")
     draft()
     # Publishing changes only visibility; release notes remain operator-owned.
     published = api.send("PATCH", f"{root}/releases/{release_id}", {"draft": False})
     require(published.get("draft") is False and published.get("tag_name") == tag, "Release did not become public")
-    check_immutable_release(published)
-    check_assets(release_assets(api, root, published), files, False, complete=True)
+    published = current()
+    require(not published["draft"], "Release did not remain public")
+    check_assets(release_assets(api, root, published), files, complete=True)
     return {"published": "true", "release_id": str(release_id), "tag": tag}
 
 
@@ -581,7 +542,7 @@ def main():
                 version = json.loads((args.output / RECEIPT).read_bytes())["version"]
                 print("Dry run: no Release writes or catalog notification. Publication additionally requires "
                       "a signed annotated v" + version + " tag at the verified commit passing GitHub signature "
-                      "verification, manual acceptance in Release notes, and an immutable published Release.")
+                      "verification and manual acceptance in Release notes.")
         else:
             result = publish_bundle(api, args.repository, args.directory, args.asset_digests)
         if "GITHUB_OUTPUT" in os.environ:
