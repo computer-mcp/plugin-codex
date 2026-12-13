@@ -138,6 +138,50 @@ def checked_revision(directory, expected, label):
     return actual
 
 
+def registered_host_manifest(lock: bytes) -> str:
+    def unique_object(items):
+        value = dict(items)
+        require(len(value) == len(items), "Host Package.resolved has duplicate JSON object keys")
+        return value
+
+    try:
+        resolved = json.loads(lock, object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Host Package.resolved is not valid JSON") from error
+    require(isinstance(resolved, dict) and isinstance(resolved.get("pins"), list),
+            "Host Package.resolved must contain a pins array")
+
+    identities = set()
+    for pin in resolved["pins"]:
+        identity = pin.get("identity") if isinstance(pin, dict) else None
+        require(isinstance(identity, str) and identity and identity.strip() == identity,
+                "Host Package.resolved contains a pin without a valid identity")
+        require(identity not in identities, "Host Package.resolved contains a duplicate pin identity")
+        identities.add(identity)
+
+    sdk_settings = {
+        "swift-sdk": "[]",
+        "swift-mcp-sdk": '[.define("MCP_SERVER_WAIT_UNTIL_FINISHED")]',
+    }
+    matches = [package for package in sdk_settings if package in identities]
+    require(matches, "Host Package.resolved has no supported MCP SDK pin (swift-sdk or swift-mcp-sdk)")
+    require(len(matches) == 1, "Host Package.resolved has both swift-sdk and swift-mcp-sdk pins")
+    package, = matches
+    return f"""
+package.targets.append(.executableTarget(
+  name: "CodexRegisteredHost",
+  dependencies: [
+    "ComputerMCPConfiguration", "ComputerMCPCore", "ComputerMCPGateway", "ComputerMCPMacOS",
+    "ComputerMCPPermissions", "ComputerMCPPlatform", "ComputerMCPPlugins", "ComputerMCPTransport",
+    "computer-mcp-execution-bootstrap",
+    .product(name: "MCP", package: "{package}"),
+  ],
+  path: "Tests/CodexRegisteredHost",
+  swiftSettings: {sdk_settings[package]}
+))
+"""
+
+
 def prepare_pinned_host(options):
     pin = options.host_revision or full_revision(HOST_PIN.read_text(encoding="ascii").strip())
     require(options.host_source != REPOSITORY, "Host and plugin require separate checkouts")
@@ -156,22 +200,14 @@ def prepare_pinned_host(options):
         with archive.stdout, tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
             tar.extractall(source, filter="data")
         require(archive.wait(timeout=30) == 0, "Failed to export pinned Host source")
+    lock_path = source / "Package.resolved"
+    lock = lock_path.read_bytes()
+    fixture_manifest = registered_host_manifest(lock)
     target = source / "Tests/CodexRegisteredHost"
     target.mkdir()
     shutil.copy2(REGISTERED_HOST_SOURCE, target / REGISTERED_HOST_SOURCE.name)
     with (source / "Package.swift").open("a") as manifest:
-        manifest.write("""
-package.targets.append(.executableTarget(
-  name: "CodexRegisteredHost",
-  dependencies: [
-    "ComputerMCPConfiguration", "ComputerMCPCore", "ComputerMCPGateway", "ComputerMCPMacOS",
-    "ComputerMCPPermissions", "ComputerMCPPlatform", "ComputerMCPPlugins", "ComputerMCPTransport",
-    "computer-mcp-execution-bootstrap",
-    .product(name: "MCP", package: "swift-sdk"),
-  ],
-  path: "Tests/CodexRegisteredHost"
-))
-""")
+        manifest.write(fixture_manifest)
     options.package = stage / "relocated"
     verified = subprocess.run([
         sys.executable, str(REPOSITORY / "scripts/check-package.py"),
@@ -182,9 +218,8 @@ package.targets.append(.executableTarget(
     options.adapter = executable(str(options.package / ADAPTER_PATH))
     build = ["/usr/bin/swift", "build", "--package-path", str(source),
              "--build-system", "native", "--disable-swift-testing", "--disable-automatic-resolution"]
-    lock = (source / "Package.resolved").read_bytes()
     subprocess.run([*build, "--product", "CodexRegisteredHost"], check=True)
-    require((source / "Package.resolved").read_bytes() == lock, "Host dependency lock changed")
+    require(lock_path.read_bytes() == lock, "Host dependency lock changed")
     binary_directory = Path(subprocess.check_output([*build, "--show-bin-path"], text=True).strip())
     options.host = executable(str(binary_directory / "CodexRegisteredHost"))
     bootstrap = executable(str(binary_directory / "computer-mcp-execution-bootstrap"))

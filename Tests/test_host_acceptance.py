@@ -20,6 +20,62 @@ acceptance = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acceptance)
 
 
+class RegisteredHostManifestTests(unittest.TestCase):
+    def test_selects_sdk_from_host_lock_and_preserves_fixture_target(self):
+        for identity, settings in (
+            ("swift-sdk", "[]"),
+            ("swift-mcp-sdk", '[.define("MCP_SERVER_WAIT_UNTIL_FINISHED")]'),
+        ):
+            with self.subTest(identity=identity):
+                lock = json.dumps({"version": 3, "pins": [
+                    {"identity": "other-dependency", "kind": "remoteSourceControl"},
+                    {"identity": identity, "kind": "remoteSourceControl",
+                     "location": "https://example.invalid/sdk", "state": {"revision": "a" * 40}},
+                ]}).encode()
+                self.assertEqual(acceptance.registered_host_manifest(lock), f'''
+package.targets.append(.executableTarget(
+  name: "CodexRegisteredHost",
+  dependencies: [
+    "ComputerMCPConfiguration", "ComputerMCPCore", "ComputerMCPGateway", "ComputerMCPMacOS",
+    "ComputerMCPPermissions", "ComputerMCPPlatform", "ComputerMCPPlugins", "ComputerMCPTransport",
+    "computer-mcp-execution-bootstrap",
+    .product(name: "MCP", package: "{identity}"),
+  ],
+  path: "Tests/CodexRegisteredHost",
+  swiftSettings: {settings}
+))
+''')
+
+    def test_rejects_missing_malformed_duplicate_and_ambiguous_locks(self):
+        cases = (
+            (b'', ValueError, "not valid JSON"),
+            (b'\xff', ValueError, "not valid JSON"),
+            (b'{"pins":', ValueError, "not valid JSON"),
+            (b'[]', AssertionError, "pins array"),
+            (b'{}', AssertionError, "pins array"),
+            (b'{"pins": {}}', AssertionError, "pins array"),
+            (b'{"pins": []}', AssertionError, "no supported MCP SDK pin"),
+            (b'{"pins": [{"identity": "other"}]}', AssertionError, "no supported MCP SDK pin"),
+            (b'{"pins": [null]}', AssertionError, "without a valid identity"),
+            (b'{"pins": [{}]}', AssertionError, "without a valid identity"),
+            (b'{"pins": [{"identity": 1}]}', AssertionError, "without a valid identity"),
+            (b'{"pins": [{"identity": ""}]}', AssertionError, "without a valid identity"),
+            (b'{"pins": [{"identity": " swift-sdk"}]}', AssertionError, "without a valid identity"),
+            (b'{"pins": [{"identity": "swift-sdk"}, {"identity": "swift-sdk"}]}',
+             AssertionError, "duplicate pin identity"),
+            (b'{"pins": [{"identity": "other"}, {"identity": "other"}]}',
+             AssertionError, "duplicate pin identity"),
+            (b'{"pins": [{"identity": "swift-sdk"}, {"identity": "swift-mcp-sdk"}]}',
+             AssertionError, "has both swift-sdk and swift-mcp-sdk"),
+            (b'{"pins": [], "pins": []}', AssertionError, "duplicate JSON object keys"),
+            (b'{"pins": [{"identity": "swift-sdk", "state": {"revision": "a", "revision": "b"}}]}',
+             AssertionError, "duplicate JSON object keys"),
+        )
+        for lock, error, message in cases:
+            with self.subTest(lock=lock), self.assertRaisesRegex(error, message):
+                acceptance.registered_host_manifest(lock)
+
+
 class HostAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

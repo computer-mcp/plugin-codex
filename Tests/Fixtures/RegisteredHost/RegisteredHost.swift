@@ -156,7 +156,11 @@ struct RegisteredHost {
         configuration: configuration, registry: gateway)
       do {
         try await server.start(transport: MCPInitializeNormalizationTransport(wrapping: transport))
-        await server.waitUntilCompleted()
+        #if MCP_SERVER_WAIT_UNTIL_FINISHED
+          try await server.waitUntilFinished()
+        #else
+          await server.waitUntilCompleted()
+        #endif
       } catch {
         await gateway.shutdown()
         throw error
