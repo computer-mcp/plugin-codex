@@ -5,10 +5,12 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -92,6 +94,169 @@ class HostAcceptanceTests(unittest.TestCase):
             acceptance.parse_arguments(arguments)
         self.assertEqual(error.exception.code, 2)
         self.assertFalse((self.root / "output").exists(), "Parsing must not create runtime state")
+
+    def selection_fixture(self, project_count=1):
+        options = acceptance.parse_arguments(self.container_arguments("a" * 40))
+        options.output_directory = Path(tempfile.mkdtemp(dir=self.root)) / "scenario"
+        return acceptance.Fixture(options, project_count=project_count)
+
+    @staticmethod
+    def selection_response(indirect, catalog=None, project="primary"):
+        catalog = {"isError": False, "structuredContent": {"methods": ["fixture"]}} if catalog is None else catalog
+        content = {"gateway_execution": {"project_id": project}}
+        if indirect:
+            content["result"] = catalog
+        else:
+            content.update(catalog.get("structuredContent", {}))
+        return {"isError": catalog.get("isError", False) if not indirect else False,
+                "structuredContent": content}
+
+    def exercise_selection(self, fixture, responses):
+        hosts = []
+
+        def make_host(owner, indirect, **kwargs):
+            host = Mock()
+            host.dispatch.return_value = responses[indirect]
+            hosts.append((indirect, host))
+            return host
+
+        with patch.object(acceptance, "Host", side_effect=make_host), contextlib.redirect_stdout(io.StringIO()):
+            fixture.project_selection()
+        for indirect, host in hosts:
+            host.dispatch.assert_called_once_with("codex.protocol.methods.list", select_project=False)
+            host.close.assert_called_once_with()
+
+    def test_project_selection_success_and_no_project_refusal(self):
+        fixture = self.selection_fixture()
+        self.exercise_selection(fixture, {route: self.selection_response(route) for route in (False, True)})
+        self.assertIn("catalog-single-project-inferred", fixture.steps)
+        fixture = self.selection_fixture(project_count=0)
+        self.exercise_selection(fixture, {
+            False: {"isError": True, "structuredContent": {"error": {"code": "gateway.tool_unknown"}}},
+            True: {"isError": True, "structuredContent": {"error": {"code": "policy.project_required"}}},
+        })
+        self.assertIn("catalog-no-project-refused", fixture.steps)
+
+    def test_project_selection_diagnoses_invalid_catalogs_without_disclosing_values(self):
+        secret = "PRIVATE-RESPONSE-VALUE"
+        good = {route: self.selection_response(route) for route in (False, True)}
+        cases = []
+        for indirect in (False, True):
+            route, layer = ("forwarded", "inner") if indirect else ("direct", "outer")
+            for content, reason in (({}, "missing"), ({"methods": []}, "empty"),
+                                    ({"methods": secret}, "malformed")):
+                cases.append((indirect, self.selection_response(indirect, {"structuredContent": content}),
+                              (route, layer, "methods", reason)))
+            cases.append((indirect, self.selection_response(indirect, project=secret),
+                          (route, "outer", "project")))
+            for error in ({"isError": True}, {"structuredContent": {"error": {
+                    "code": "permission.invalid_authorization", "call_dispatched": False, "message": secret}}}):
+                catalog = {"isError": error.get("isError", False), "structuredContent": {
+                    "methods": ["fixture"], **error.get("structuredContent", {})}}
+                cases.append((indirect, self.selection_response(indirect, catalog), (route, layer, "error")))
+        cases.append((True, {"isError": True, "structuredContent": {"error": {
+            "code": "permission.invalid_authorization", "call_dispatched": False, "message": secret}}},
+            ("forwarded", "outer", "error", "permission.invalid_authorization", "false")))
+        cases.append((True, {"isError": False, "structuredContent": {
+            "gateway_execution": {"project_id": "primary"}}}, ("forwarded", "outer")))
+        cases.append((True, {"isError": False, "structuredContent": {
+            "gateway_execution": {"project_id": "primary"}, "result": good[False],
+            "error": {"code": "permission.invalid_authorization", "message": secret}}},
+            ("forwarded", "outer", "error")))
+        for indirect, response, keywords in cases:
+            with self.subTest(route=indirect, keywords=keywords):
+                fixture = self.selection_fixture()
+                responses = dict(good)
+                responses[indirect] = response
+                with self.assertRaises((AssertionError, RuntimeError, KeyError, TypeError)) as failure:
+                    self.exercise_selection(fixture, responses)
+                detail = str(failure.exception).lower()
+                for keyword in keywords:
+                    self.assertIn(keyword, detail)
+                self.assertNotIn(secret.lower(), detail)
+
+    def test_project_selection_does_not_echo_unrecognized_error_fields(self):
+        secret = "PRIVATE-UNKNOWN-CODE"
+        response = {"isError": True, "structuredContent": {"error": {
+            "code": secret, "call_dispatched": secret, "message": secret},
+            "gateway_execution": {"project_id": secret}}}
+        fixture = self.selection_fixture()
+        with self.assertRaises((AssertionError, RuntimeError, KeyError, TypeError)) as failure:
+            self.exercise_selection(fixture, {False: response})
+        self.assertNotIn(secret, str(failure.exception))
+
+    def test_project_selection_sanitizes_dispatch_exception_and_traceback(self):
+        secret = "PRIVATE-JSON-RPC-VALUE"
+        host_type = acceptance.Host
+        for indirect in (False, True):
+            for code in (-32603, secret):
+                with self.subTest(indirect=indirect, code=code):
+                    fixture = self.selection_fixture()
+
+                    def host_for_route(owner, indirect, **kwargs):
+                        host = object.__new__(host_type)
+                        host.fixture, host.indirect, host.workspace = owner, indirect, "primary"
+                        client = object.__new__(acceptance.MCPClient)
+                        client.process = SimpleNamespace(stdin=io.StringIO())
+                        client.evidence, client.timeout, client.sequence = io.StringIO(), 1, 0
+                        client.queue, client.failure = queue.Queue(), None
+                        response = ({"jsonrpc": "2.0", "id": 1, "error": {
+                            "code": code, "message": secret, "data": {"token": secret}}}
+                            if indirect == target else
+                            {"jsonrpc": "2.0", "id": 1, "result": self.selection_response(indirect)})
+                        client.queue.put(response)
+                        host.client = client
+                        host.close = Mock()
+                        return host
+
+                    target = indirect
+                    with patch.object(acceptance, "Host", side_effect=host_for_route):
+                        try:
+                            fixture.project_selection()
+                        except AssertionError as error:
+                            detail = str(error).lower()
+                            rendered = "".join(traceback.format_exception(error))
+                        else:
+                            self.fail("JSON-RPC error was accepted")
+                    self.assertIn("forwarded" if indirect else "direct", detail)
+                    self.assertIn("outer", detail)
+                    self.assertIn("dispatch", detail)
+                    self.assertIn("json-rpc", detail)
+                    if code == -32603:
+                        self.assertIn(str(code), detail)
+                    self.assertNotIn(secret, rendered)
+
+        fixture = self.selection_fixture()
+        host = Mock()
+        host.dispatch.side_effect = AssertionError(secret)
+        with patch.object(acceptance, "Host", return_value=host):
+            try:
+                fixture.project_selection()
+            except AssertionError as error:
+                self.assertIn("dispatch", str(error).lower())
+                self.assertNotIn(secret, "".join(traceback.format_exception(error)))
+            else:
+                self.fail("dispatch exception was accepted")
+
+    def test_project_selection_failure_reaches_report_without_response_secrets(self):
+        fixture = self.selection_fixture()
+        secret = "PRIVATE-REPORT-VALUE"
+        response = {"isError": True, "structuredContent": {"error": {
+            "code": "permission.invalid_authorization", "call_dispatched": False, "message": secret}}}
+        host = Mock()
+        host.dispatch.return_value = response
+        with patch.object(acceptance, "Fixture", return_value=fixture), \
+                patch.object(fixture, "setup"), patch.object(fixture, "cleanup", return_value=[]), \
+                patch.object(fixture, "registered_container", side_effect=fixture.project_selection), \
+                patch.object(acceptance, "Host", return_value=host), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(acceptance.run(fixture.options), 1)
+        report = json.loads((fixture.root / "report.json").read_text())
+        self.assertIn("direct", report["failure"].lower())
+        self.assertIn("outer", report["failure"].lower())
+        self.assertIn("permission.invalid_authorization", report["failure"])
+        self.assertNotIn(secret, json.dumps(report))
+        self.assertNotIn(secret, output.getvalue())
 
     def test_fixture_arguments_do_not_launch_or_create_state(self):
         parsed = acceptance.parse_arguments(self.arguments + ["--mode", "fixture"])
