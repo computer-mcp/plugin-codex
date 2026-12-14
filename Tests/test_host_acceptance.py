@@ -5,10 +5,12 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -182,6 +184,59 @@ class HostAcceptanceTests(unittest.TestCase):
         with self.assertRaises((AssertionError, RuntimeError, KeyError, TypeError)) as failure:
             self.exercise_selection(fixture, {False: response})
         self.assertNotIn(secret, str(failure.exception))
+
+    def test_project_selection_sanitizes_dispatch_exception_and_traceback(self):
+        secret = "PRIVATE-JSON-RPC-VALUE"
+        host_type = acceptance.Host
+        for indirect in (False, True):
+            for code in (-32603, secret):
+                with self.subTest(indirect=indirect, code=code):
+                    fixture = self.selection_fixture()
+
+                    def host_for_route(owner, indirect, **kwargs):
+                        host = object.__new__(host_type)
+                        host.fixture, host.indirect, host.workspace = owner, indirect, "primary"
+                        client = object.__new__(acceptance.MCPClient)
+                        client.process = SimpleNamespace(stdin=io.StringIO())
+                        client.evidence, client.timeout, client.sequence = io.StringIO(), 1, 0
+                        client.queue, client.failure = queue.Queue(), None
+                        response = ({"jsonrpc": "2.0", "id": 1, "error": {
+                            "code": code, "message": secret, "data": {"token": secret}}}
+                            if indirect == target else
+                            {"jsonrpc": "2.0", "id": 1, "result": self.selection_response(indirect)})
+                        client.queue.put(response)
+                        host.client = client
+                        host.close = Mock()
+                        return host
+
+                    target = indirect
+                    with patch.object(acceptance, "Host", side_effect=host_for_route):
+                        try:
+                            fixture.project_selection()
+                        except AssertionError as error:
+                            detail = str(error).lower()
+                            rendered = "".join(traceback.format_exception(error))
+                        else:
+                            self.fail("JSON-RPC error was accepted")
+                    self.assertIn("forwarded" if indirect else "direct", detail)
+                    self.assertIn("outer", detail)
+                    self.assertIn("dispatch", detail)
+                    self.assertIn("json-rpc", detail)
+                    if code == -32603:
+                        self.assertIn(str(code), detail)
+                    self.assertNotIn(secret, rendered)
+
+        fixture = self.selection_fixture()
+        host = Mock()
+        host.dispatch.side_effect = AssertionError(secret)
+        with patch.object(acceptance, "Host", return_value=host):
+            try:
+                fixture.project_selection()
+            except AssertionError as error:
+                self.assertIn("dispatch", str(error).lower())
+                self.assertNotIn(secret, "".join(traceback.format_exception(error)))
+            else:
+                self.fail("dispatch exception was accepted")
 
     def test_project_selection_failure_reaches_report_without_response_secrets(self):
         fixture = self.selection_fixture()
