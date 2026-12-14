@@ -237,6 +237,66 @@ def unwrap(result, indirect=False):
     return result
 
 
+def project_selection_error_detail(error):
+    if not isinstance(error, dict):
+        return ""
+    detail = ""
+    code = error.get("code")
+    if type(code) in (str, int) and code in {
+        -32700, -32600, -32601, -32602, -32603,
+        "configuration.changed", "gateway.capability_disabled", "gateway.execution_failed",
+        "gateway.invalid_arguments", "gateway.tool_unknown", "permission.denied",
+        "permission.invalid_authorization", "permission.required", "permission.unavailable",
+        "policy.project_denied", "policy.project_required",
+    }:
+        detail += f" code={code}"
+    dispatched = error.get("call_dispatched")
+    if isinstance(dispatched, bool):
+        detail += f" call_dispatched={str(dispatched).lower()}"
+    return detail
+
+
+def project_selection_content(response, location):
+    require(isinstance(response, dict), f"{location} malformed tool result")
+    content = response.get("structuredContent")
+    error = isinstance(content, dict) and "error" in content
+    if response.get("isError") or error:
+        detail = project_selection_error_detail(content["error"]) if error else ""
+        raise AssertionError(f"{location} tool error{detail}")
+    require("structuredContent" in response, f"{location} missing structuredContent")
+    require(isinstance(content, dict), f"{location} malformed structuredContent")
+    return content
+
+
+def require_single_project_catalog(host, name, indirect):
+    route = "forwarded" if indirect else "direct"
+    outer = f"{route} outer"
+    try:
+        response = host.dispatch(name, select_project=False)
+    except Exception as error:
+        failure = "dispatch failed"
+        if (isinstance(error, AssertionError) and len(error.args) == 1
+                and isinstance(error.args[0], dict) and "error" in error.args[0]):
+            failure = "dispatch JSON-RPC error" + project_selection_error_detail(error.args[0]["error"])
+    else:
+        content = project_selection_content(response, outer)
+        location, catalog = outer, content
+        if indirect:
+            require("result" in content, f"{outer} missing result")
+            location = f"{route} inner"
+            catalog = project_selection_content(content["result"], location)
+        require("methods" in catalog, f"{location} missing methods")
+        methods = catalog["methods"]
+        require(isinstance(methods, list), f"{location} malformed methods")
+        require(methods, f"{location} empty methods")
+        execution = content.get("gateway_execution")
+        require(isinstance(execution, dict) and execution.get("project_id") == "primary",
+                f"{outer} project mismatch (expected primary)")
+        return
+    # The client may attach the raw reply to the original exception.
+    raise AssertionError(f"{outer} {failure}")
+
+
 def require_refusal(result, detail):
     if not result.get("isError"):
         result = result.get("structuredContent", {}).get("result", result)
@@ -889,12 +949,10 @@ path = {q(str(self.root / name))}
         name = "codex.protocol.methods.list"
         for indirect in (False, True):
             host = Host(self, indirect=indirect, profile="scoped", unbound=True)
-            response = host.dispatch(name, select_project=False)
             if self.project_count:
-                catalog = unwrap(response) if indirect else response
-                require(catalog["structuredContent"]["methods"], catalog)
-                require(response["structuredContent"]["gateway_execution"]["project_id"] == "primary", response)
+                require_single_project_catalog(host, name, indirect)
             else:
+                response = host.dispatch(name, select_project=False)
                 require_refusal(response, "policy.project_required" if indirect else "gateway.tool_unknown")
             host.close()
         require(not (self.home / "vendor.json").exists(), "Project selection started the peer")
