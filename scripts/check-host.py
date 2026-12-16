@@ -10,6 +10,7 @@ workspaces, runtime homes and failure injection targets are private to this run.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import queue
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -323,7 +325,7 @@ def observe_worktree_removal(result, worktree_id, project, operation_id):
         if isinstance(structured, dict):
             error = structured.get("error")
             execution = structured.get("gateway_execution")
-            # Project refresh can interrupt an observation while the original removal settles.
+            # A bound gateway interruption carries no worktree state.
             if (isinstance(error, dict)
                     and isinstance(execution, dict) and execution.get("capability_id") == "mcp.tools.call"
                     and execution.get("project_id") == "primary" and "result" not in structured
@@ -340,6 +342,94 @@ def observe_worktree_removal(result, worktree_id, project, operation_id):
         return observed_id, unwrap(result)
     require(current["state"] == "removing" and current["host_state"] in {"reserved", "running"}, current)
     return observed_id, None
+
+
+def wait_for_host_removal(database, response, worktree, profile, timeout, *, expected_oid=None):
+    execution = response["structuredContent"].get("gateway_execution")
+    project = worktree["project_id"]
+    require(isinstance(execution, dict) and execution.get("capability_id") == "mcp.tools.call"
+            and execution.get("profile_id") == profile and execution.get("project_id") == project
+            and isinstance(execution.get("request_id"), str) and execution["request_id"],
+            "Interrupted removal lacks matching gateway execution metadata")
+    request_id = execution["request_id"]
+    worktree_id = uuid.UUID(worktree["resolved"]["worktree_id"])
+    creation_id = uuid.UUID(worktree["operation_id"])
+    action = "projects.remove"
+    operation_identity = None
+
+    def completed():
+        nonlocal operation_identity
+        try:
+            # Each SELECT takes a fresh snapshot of the disposable Host's operation store.
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0)) as connection:
+                rows = connection.execute(
+                    "SELECT id, invocationID, state, payload FROM hostOperations "
+                    "WHERE json_extract(CAST(payload AS TEXT), '$.binding.admission.requestID') = ? LIMIT 2",
+                    (request_id,),
+                ).fetchall()
+        except sqlite3.Error as error:
+            if (getattr(error, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY:
+                return None
+            raise RuntimeError("Could not read the fixture Host operation store") from None
+        if not rows:
+            return None
+        require(len(rows) == 1, "Interrupted removal matched multiple Host operations")
+        row_id, row_invocation, state, payload = rows[0]
+        try:
+            record = json.loads(payload)
+            binding = record["binding"]
+            admission = binding["admission"]
+            operation_id, invocation_id = uuid.UUID(row_id), uuid.UUID(row_invocation)
+            bound_worktree_id = uuid.UUID(binding["worktreeID"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise AssertionError("Malformed fixture Host removal record") from None
+        require(record.get("id") == row_id and admission.get("id") == row_invocation
+                and operation_id not in {creation_id, invocation_id} and record.get("state") == state
+                and binding.get("action") == admission.get("action") == action
+                and admission.get("requestID") == request_id and admission.get("upstreamName") == "mcp.tools.call"
+                and admission.get("reference") == {"serverID": "codex", "toolName": "codex.worktree.remove.perform"}
+                and admission.get("profileID") == profile and admission.get("sourceProjectID") == "primary"
+                and admission.get("projectID") == project and bound_worktree_id == worktree_id,
+                "Fixture Host removal record did not match the interrupted invocation")
+        identity = operation_id, invocation_id
+        require(operation_identity is None or operation_identity == identity,
+                "Fixture Host removal operation identity changed")
+        operation_identity = identity
+        result = record.get("result")
+        if state in {"reserved", "running"}:
+            require(result is None and record.get("error") is None, "Malformed pending Host removal record")
+            return None
+        require(state == "completed", "Fixture Host removal did not complete successfully")
+        require(isinstance(result, dict) and record.get("error") is None
+                and result.get("project_id") == project and result.get("worktree_id") == str(worktree_id)
+                and isinstance(result.get("branch"), str) and result["branch"]
+                and isinstance(result.get("termination_warnings"), list)
+                and all(isinstance(warning, str) for warning in result["termination_warnings"])
+                and isinstance(result.get("oid"), str)
+                and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", result["oid"])
+                and (expected_oid is None or result["oid"] == expected_oid),
+                "Fixture Host removal completion did not match the expected worktree and commit")
+        return {"operation_id": str(operation_id), "invocation_id": row_invocation, "action": action,
+                "source_project_id": "primary", "project_id": project, "state": state,
+                "result": result, "error": None}
+
+    return wait_until(completed, timeout, "Fixture Host removal completion")
+
+
+def read_completed_worktree_removal(host, selector, project, completion):
+    result = host.raw("codex.worktree.managed.read", selector, gateway_envelope=True, phase="recovery")
+    operation_id = uuid.UUID(completion["operation_id"])
+    _, removed = observe_worktree_removal(result, selector["managed_worktree_id"], project, operation_id)
+    if removed is None:
+        unwrap(result, indirect=True)
+        raise AssertionError("Primary removal read did not report the completed operation")
+    execution = result["structuredContent"].get("gateway_execution")
+    require(isinstance(execution, dict) and execution.get("capability_id") == "mcp.tools.call"
+            and execution.get("project_id") == "primary" and removed.get("host_state") == "completed"
+            and removed.get("invocation_id") == completion["invocation_id"]
+            and unwrap(removed["host_response"]) == completion,
+            "Primary removal read did not match the fixture Host completion")
+    return removed
 
 
 def archive_disposition(result, thread_id):
@@ -525,11 +615,15 @@ class Host:
         self.workspace = project
         self.catalog = self.project_catalog()
 
-    def raw(self, name, arguments=None, timeout=None, *, gateway_envelope=False):
+    def raw(self, name, arguments=None, timeout=None, *, gateway_envelope=False, phase=None):
         name = name if name.startswith("codex.") else "codex.app." + name
         arguments = arguments or {}
         require(set(arguments) <= self.catalog[name]["inputSchema"]["properties"].keys(), {"tool": name, "undeclared_inputs": sorted(set(arguments) - self.catalog[name]["inputSchema"]["properties"].keys())})
-        result = self.dispatch(name, arguments, timeout)
+        try:
+            result = self.dispatch(name, arguments, timeout)
+        finally:
+            if phase is not None:
+                self.fixture.last_tool_call = {"tool": name, "project_id": self.workspace, "phase": phase}
         return unwrap(result) if self.indirect and not gateway_envelope else result
 
     def dispatch(self, name, arguments=None, timeout=None, *, select_project=True):
@@ -543,8 +637,8 @@ class Host:
         self.fixture.last_tool_call = {"tool": name, "project_id": project.get("project_id")}
         return self.client.send("tools/call", params, timeout=timeout)
 
-    def call(self, name, arguments=None, timeout=None):
-        response = self.raw(name, arguments, timeout)
+    def call(self, name, arguments=None, timeout=None, *, phase=None):
+        response = self.raw(name, arguments, timeout, phase=phase)
         if name.startswith("codex.protocol.") and not response.get("isError"):
             return response["structuredContent"]
         return unwrap(response)
@@ -1033,8 +1127,8 @@ path = {q(str(self.root / name))}
         b = Host(self, streams=a.observer_streams)
         a.select_project(child)
         b.select_project(child)
-        checked = a.call(source_tool + "managed.read", selector(worktree))
-        reread = a.call(source_tool + "managed.read", selector(worktree))
+        checked = a.call(source_tool + "managed.read", selector(worktree), phase="initial")
+        reread = a.call(source_tool + "managed.read", selector(worktree), phase="initial")
         leases = a.call(source_tool + "leases.list")["leases"]
         require(checked == reread and checked["operation_id"] == worktree["operation_id"]
                 and [row["id"] for row in leases] == [worktree["lease"]["lease_id"]], [checked, leases])
@@ -1098,18 +1192,16 @@ path = {q(str(self.root / name))}
         a = Host(self, profile="scoped", unbound=True)
         a.select_project(child)
         response = a.dispatch(source_tool + "remove.perform", removal["perform_arguments"])
-        a.select_project("primary")
         error = response.get("structuredContent", {}).get("error", {})
-        if response.get("isError") and interrupted_mcp_call(error):
-            operation_id = None
-            def observe():
-                nonlocal operation_id
-                result = a.dispatch(source_tool + "managed.read", selector(worktree))
-                operation_id, completed = observe_worktree_removal(result, worktree["id"], child, operation_id)
-                return completed
-            removed = wait_until(observe, self.options.timeout_seconds, "Scoped removal settlement")
+        reply_lost = response.get("isError") and interrupted_mcp_call(error)
+        if reply_lost:
+            completion = wait_for_host_removal(self.root / "host.sqlite", response, worktree, "scoped",
+                                               self.options.timeout_seconds)
         else:
             removed = unwrap(response, indirect=True)
+        a.select_project("primary")
+        if reply_lost:
+            removed = read_completed_worktree_removal(a, selector(worktree), child, completion)
         require(removed["state"] == "removed" and not checkout.exists(), removed)
         a.call(source_tool + "leases.release", {"lease_id": parent["id"],
                "expected_revision": parent["revision"], "reason": "scoped acceptance complete"})
@@ -1366,14 +1458,14 @@ path = {q(str(self.root / name))}
     def remove_worktree(self, host, worktree, parent):
         worktree_id, project = worktree["id"], worktree["project_id"]
         selector = {"managed_worktree_id": worktree_id}
-        observed = host.call("codex.worktree.managed.read", selector)
+        observed = host.call("codex.worktree.managed.read", selector, phase="initial")
         require(observed["state"] == "active" and observed["operation_id"] == worktree["operation_id"], observed)
         host.select_project("other")
-        refused = host.raw("codex.worktree.managed.read", selector)
+        refused = host.raw("codex.worktree.managed.read", selector, phase="initial")
         require(refused.get("isError") is True and "Unknown Computer MCP-managed worktree" in json.dumps(refused),
                 refused)
         host.select_project(project)
-        require(host.call("codex.worktree.managed.read", selector)["project_id"] == project,
+        require(host.call("codex.worktree.managed.read", selector, phase="initial")["project_id"] == project,
                 "Caller did not resolve its derived project")
         path = self.projects[project]
         trigger = path / "fixture-edit-request"
@@ -1397,7 +1489,10 @@ path = {q(str(self.root / name))}
         response = host.dispatch("codex.worktree.remove.perform", plan["perform_arguments"])
         error = response.get("structuredContent", {}).get("error", {})
         reply_lost = response.get("isError") and interrupted_mcp_call(error)
-        if not reply_lost:
+        if reply_lost:
+            completion = wait_for_host_removal(self.root / "host.sqlite", response, worktree, "acceptance",
+                                               self.options.timeout_seconds, expected_oid=tip)
+        else:
             removed = unwrap(response, indirect=True)
         host.select_project("primary")
         writers = [peer["pid"], *child_pids[:2]]
@@ -1407,18 +1502,9 @@ path = {q(str(self.root / name))}
             return all(exited(pid) for pid in writers)
 
         if reply_lost:
-            removal_id = None
-
-            def observe_removal():
-                nonlocal removal_id, source_observed_after_exit
-                # Only a read started after writer exit can also serve as the final source readback.
-                stopped = writers_exited()
-                observation = host.raw("codex.worktree.managed.read", selector, gateway_envelope=True)
-                removal_id, completed = observe_worktree_removal(observation, worktree_id, project, removal_id)
-                source_observed_after_exit = stopped and completed is not None
-                return completed
-
-            removed = wait_until(observe_removal, self.options.timeout_seconds, "Host removal observation")
+            # Only a read started after writer exit can also serve as the final source readback.
+            source_observed_after_exit = writers_exited()
+            removed = read_completed_worktree_removal(host, selector, project, completion)
             self.record("interrupted-removal-reply-recovered-without-replaying")
         require(removed["state"] == "removed" and removed["host_state"] == "completed"
                 and removed["operation_id"] != worktree["operation_id"], removed)
@@ -1428,7 +1514,7 @@ path = {q(str(self.root / name))}
         require(not path.exists(), f"Host still has the removed checkout: {path}")
         wait_until(writers_exited, 15, "Removed worktree still has its vendor or supervisor")
         if not source_observed_after_exit:
-            source = host.call("codex.worktree.managed.read", selector)
+            source = host.call("codex.worktree.managed.read", selector, phase="final")
             require(source["state"] == "removed" and source["operation_id"] == removed["operation_id"], source)
         recovery = self.root / "worktree-recovery"
         repositories = [entry.parent for entry in recovery.rglob("HEAD") if (entry.parent / "objects").is_dir()]

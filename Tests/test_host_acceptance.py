@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -761,6 +762,212 @@ class HostAcceptanceTests(unittest.TestCase):
         self.assertEqual(len(report["cleanup_errors"]), 2)
         self.assertEqual(report["cleanup_errors"][0], "Fixture cleanup: Fixture teardown failed")
         self.assertIn("Binary digest verification:", report["cleanup_errors"][1])
+
+
+class HostRemovalBarrierTests(unittest.TestCase):
+    # HostOperationStore uses UUID.uuidString (uppercase) in columns and JSON;
+    # MCPHostOperations.envelope lowercases only operation_id and result.worktree_id.
+    operation = "91807494-D50C-4D89-9E0A-D17B608ECF66"
+    invocation = "0447FAD0-A4CB-4C82-9BCD-357BE8F3D37B"
+    worktree_id = "B1A2C3D4-1234-4567-89AB-123456789ABC"
+    creation = "12345678-1234-4567-89AB-123456789ABC"
+    oid = "a" * 40
+
+    def setUp(self):
+        build = SCRIPT.parent.parent / ".build"
+        build.mkdir(exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=build)
+        self.addCleanup(self.temporary.cleanup)
+        self.database = Path(self.temporary.name) / "host.sqlite"
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("CREATE TABLE hostOperations (id TEXT PRIMARY KEY, invocationID TEXT NOT NULL UNIQUE, state TEXT NOT NULL, payload BLOB NOT NULL)")
+            db.commit()
+        self.worktree = {"id": "managed", "project_id": "child", "operation_id": self.creation,
+                         "resolved": {"worktree_id": self.worktree_id.lower()}}
+        self.response = {"isError": True, "structuredContent": {
+            "error": {"code": "gateway.execution_failed", "message": "[mcp.request_cancelled] cancelled"},
+            "gateway_execution": {"capability_id": "mcp.tools.call", "profile_id": "acceptance",
+                                  "project_id": "child", "request_id": "request-1"}}}
+        self.record = {"id": self.operation, "state": "completed", "binding": {
+            "worktreeID": self.worktree_id, "action": "projects.remove", "admission": {
+                "id": self.invocation, "requestID": "request-1", "upstreamName": "mcp.tools.call",
+                "action": "projects.remove", "reference": {"serverID": "codex", "toolName": "codex.worktree.remove.perform"},
+                "profileID": "acceptance", "sourceProjectID": "primary", "projectID": "child"}},
+            "result": {"project_id": "child", "worktree_id": self.worktree_id.lower(), "branch": "fixture",
+                       "oid": self.oid, "termination_warnings": []}}
+
+    def put(self, record, *, row_id=None, invocation=None, state=None):
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("DELETE FROM hostOperations")
+            db.execute("INSERT INTO hostOperations VALUES (?, ?, ?, ?)",
+                       (row_id or record["id"], invocation or record["binding"]["admission"]["id"],
+                        state or record["state"], json.dumps(record).encode()))
+            db.commit()
+
+    def wait(self, timeout=1):
+        return acceptance.wait_for_host_removal(self.database, self.response, self.worktree, "acceptance", timeout,
+                                                expected_oid=self.oid)
+
+    def test_completed_and_delayed_operation_have_host_envelope_and_fresh_snapshots(self):
+        self.put(self.record)
+        completion = self.wait()
+        self.assertEqual(completion, {"operation_id": self.operation.lower(), "invocation_id": self.invocation,
+                                      "action": "projects.remove", "source_project_id": "primary",
+                                      "project_id": "child", "state": "completed", "result": self.record["result"],
+                                      "error": None})
+        pending = json.loads(json.dumps(self.record))
+        pending["state"] = "running"
+        pending.pop("result")
+        self.put(pending)
+        with patch.object(acceptance.time, "sleep", side_effect=lambda _: self.put(self.record)) as sleep:
+            self.assertEqual(self.wait(), completion)
+        sleep.assert_called_once()
+
+    def test_missing_and_pending_time_out_without_mutation(self):
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                if pending:
+                    record = json.loads(json.dumps(self.record))
+                    record["state"] = "reserved"
+                    record.pop("result")
+                    self.put(record)
+                with self.assertRaisesRegex(TimeoutError, "mutations must not be replayed"):
+                    self.wait(0.001)
+
+    def test_rejects_mismatches_failures_and_ambiguous_evidence(self):
+        cases = (("binding", "worktreeID", self.creation), ("binding", "action", "projects.provision"),
+                 ("admission", "id", self.creation), ("admission", "action", "projects.provision"),
+                 ("admission", "profileID", "scoped"), ("admission", "sourceProjectID", "other"),
+                 ("admission", "projectID", "other"), ("admission", "upstreamName", "other"),
+                 ("admission", "reference", {"serverID": "codex", "toolName": "other"}),
+                 ("result", "worktree_id", self.creation.lower()), ("result", "oid", "b" * 40),
+                 ("record", "state", "failed"), ("record", "state", "recovery_required"))
+        for section, key, value in cases:
+            with self.subTest(section=section, key=key, value=value):
+                record = json.loads(json.dumps(self.record))
+                target = {"binding": record["binding"], "admission": record["binding"]["admission"],
+                          "result": record["result"], "record": record}[section]
+                target[key] = value
+                self.put(record, invocation=self.invocation)
+                with self.assertRaises(AssertionError):
+                    self.wait()
+        self.put(self.record)
+        duplicate = json.loads(json.dumps(self.record))
+        duplicate["id"] = self.creation
+        duplicate["binding"]["admission"]["id"] = self.worktree_id
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("INSERT INTO hostOperations VALUES (?, ?, ?, ?)",
+                       (duplicate["id"], self.worktree_id, "completed", json.dumps(duplicate).encode()))
+            db.commit()
+        with self.assertRaisesRegex(AssertionError, "multiple"):
+            self.wait()
+
+    def test_rejects_malformed_records_and_wrong_gateway_identity(self):
+        self.put(self.record, row_id=self.creation)
+        with self.assertRaises(AssertionError):
+            self.wait()
+        self.put(self.record, state="running")
+        with self.assertRaises(AssertionError):
+            self.wait()
+        self.put(self.record)
+        self.response["structuredContent"]["gateway_execution"]["profile_id"] = "scoped"
+        with self.assertRaisesRegex(AssertionError, "gateway execution metadata"):
+            self.wait()
+        self.response["structuredContent"]["gateway_execution"]["profile_id"] = "acceptance"
+        with contextlib.closing(sqlite3.connect(self.database)) as db:
+            db.execute("UPDATE hostOperations SET payload = ?", (b"{invalid",))
+            db.commit()
+        with self.assertRaisesRegex(RuntimeError, "operation store"):
+            self.wait()
+
+    def test_operation_identity_cannot_change_while_pending(self):
+        pending = json.loads(json.dumps(self.record))
+        pending["state"] = "running"
+        pending.pop("result")
+        self.put(pending)
+        changed = json.loads(json.dumps(self.record))
+        changed["id"] = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+        with patch.object(acceptance.time, "sleep", side_effect=lambda _: self.put(changed)):
+            with self.assertRaisesRegex(AssertionError, "identity changed"):
+                self.wait()
+
+    def test_interrupted_removal_waits_before_catalog_and_read_without_replay(self):
+        self.put(self.record)
+        fixture = object.__new__(acceptance.Fixture)
+        fixture.root = Path(self.temporary.name)
+        child = fixture.root / "child"
+        primary = fixture.root / "primary"
+        child.mkdir()
+        primary.mkdir()
+        (child / "fixture-edit.txt").write_text("edited by the registered peer\n")
+        fixture.projects = {"child": child, "primary": primary}
+        fixture.options = SimpleNamespace(timeout_seconds=1)
+        fixture.vendor_receipt = Mock(return_value={"pid": 1})
+        fixture.git = Mock(side_effect=lambda args, *rest: self.oid if args[0] == "rev-parse" else "")
+        host = Mock()
+        host.processes.return_value = [2, 3]
+        events = []
+
+        def tool(name, *args, **kwargs):
+            if name == "codex.worktree.managed.read":
+                return {"state": "active", "operation_id": self.creation, "project_id": "child"}
+            if name == "thread.loaded.list":
+                return {"data": []}
+            if name == "codex.worktree.leases.list":
+                return {"leases": [{"id": "lease", "revision": 1}]}
+            if name == "codex.worktree.remove.plan":
+                return {"state": "removal_planned", "perform_arguments": {"plan": "one"}}
+            return {}
+
+        host.call.side_effect = tool
+        host.raw.return_value = {"isError": True, "message": "Unknown Computer MCP-managed worktree"}
+        host.select_project.side_effect = lambda project: events.append("catalog:" + project)
+        host.dispatch.side_effect = lambda *args: events.append("mutation") or self.response
+        original_wait = acceptance.wait_for_host_removal
+
+        def barrier(*args, **kwargs):
+            events.append("barrier")
+            result = original_wait(*args, **kwargs)
+            events.append("completed")
+            return result
+
+        def read(*args):
+            events.append("read")
+            raise StopIteration
+
+        worktree = dict(self.worktree, lease={"lease_id": "lease"})
+        with patch.object(acceptance, "wait_for_host_removal", side_effect=barrier), \
+             patch.object(acceptance, "read_completed_worktree_removal", side_effect=read), \
+             patch.object(acceptance, "exited", return_value=True), self.assertRaises(StopIteration):
+            fixture.remove_worktree(host, worktree, {"id": "parent", "revision": 1})
+        self.assertEqual(events, ["catalog:other", "catalog:child", "mutation", "barrier", "completed",
+                                  "catalog:primary", "read"])
+        host.dispatch.assert_called_once_with("codex.worktree.remove.perform", {"plan": "one"})
+
+    def test_recovery_read_uses_actual_plugin_envelope_and_propagates_denial(self):
+        self.put(self.record)
+        completion = self.wait()
+        removed = {"id": "managed", "project_id": "child", "source_project_id": "primary",
+                   "operation_id": self.operation.upper(), "invocation_id": self.invocation,
+                   "state": "removed", "host_state": "completed",
+                   "host_response": {"structuredContent": {"result": completion}}}
+        host = Mock()
+        host.raw.return_value = {"structuredContent": {"gateway_execution": {
+            "capability_id": "mcp.tools.call", "project_id": "primary"},
+            "result": {"structuredContent": {"result": removed}}}}
+        selector = {"managed_worktree_id": "managed"}
+        self.assertEqual(acceptance.read_completed_worktree_removal(host, selector, "child", completion), removed)
+        host.raw.assert_called_once_with("codex.worktree.managed.read", selector, gateway_envelope=True, phase="recovery")
+        for code, message in (("permission.unavailable", "invalidBinding"),
+                              ("permission.invalid_authorization", "invalidAuthorization")):
+            denial = {"isError": True, "content": [{"type": "text", "text": f"{code}: {message}"}],
+                      "structuredContent": {"error": {"code": code, "message": message},
+                                            "gateway_execution": {"capability_id": "mcp.tools.call",
+                                                                  "project_id": "primary"}}}
+            host.raw.return_value = denial
+            with self.subTest(code=code), self.assertRaises(RuntimeError) as raised:
+                acceptance.read_completed_worktree_removal(host, selector, "child", completion)
+            self.assertEqual(json.loads(str(raised.exception)), denial)
 
 
 if __name__ == "__main__":
