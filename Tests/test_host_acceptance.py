@@ -958,10 +958,16 @@ class HostRemovalBarrierTests(unittest.TestCase):
         selector = {"managed_worktree_id": "managed"}
         self.assertEqual(acceptance.read_completed_worktree_removal(host, selector, "child", completion), removed)
         host.raw.assert_called_once_with("codex.worktree.managed.read", selector, gateway_envelope=True, phase="recovery")
-        for code in ("permission.invalid_authorization", "permission.invalid_binding"):
-            host.raw.return_value = {"isError": True, "structuredContent": {"error": {"code": code}}}
-            with self.subTest(code=code), self.assertRaisesRegex(RuntimeError, code):
+        for code, message in (("permission.unavailable", "invalidBinding"),
+                              ("permission.invalid_authorization", "invalidAuthorization")):
+            denial = {"isError": True, "content": [{"type": "text", "text": f"{code}: {message}"}],
+                      "structuredContent": {"error": {"code": code, "message": message},
+                                            "gateway_execution": {"capability_id": "mcp.tools.call",
+                                                                  "project_id": "primary"}}}
+            host.raw.return_value = denial
+            with self.subTest(code=code), self.assertRaises(RuntimeError) as raised:
                 acceptance.read_completed_worktree_removal(host, selector, "child", completion)
+            self.assertEqual(json.loads(str(raised.exception)), denial)
 
 
 if __name__ == "__main__":
